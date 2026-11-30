@@ -37,6 +37,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "explore3d"), str(ROOT 
 import numba as nb
 import numpy as np
 import torch
+
+from experiment import adamw, prepare_run, write_result, resume_checkpoint, save_checkpoint
 import torch.nn.functional as F
 
 from catchment import dihedral, load
@@ -233,25 +235,24 @@ def main():
     name = f"flowtrace_{args.model}_L{args.L}_C{args.C}" + (f"_seed{args.seed}" if args.seed else "")
     train, val, test = load(args.data, args.regions.split(","))
     n = train["dem"].shape[-1]
+    prepare_run(out, name, args)
     torch.manual_seed(args.seed)
     net = build(args.model, args.C, args.L, n, in_ch=2, out_ch=1)
     net[0] = torch.nn.Conv2d(2, args.C, 3, padding=1)
     net = net.to(dev)
     nparam = sum(p.numel() for p in net.parameters())
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.01)
+    opt = adamw(net, lr=args.lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=args.steps, pct_start=0.05)
     rng = np.random.default_rng(args.seed)
     ck_path = out / f"{name}.pt"
     log = open(out / f"{name}.log", "a")
     print(f"{name}: {nparam / 1e3:.1f}k params, {len(train['dem'])} / {len(val['dem'])} / {len(test['dem'])} tiles, "
           f"{args.steps} steps", file=log, flush=True)
-    it0 = 0
-    if ck_path.exists():                                              # resume after a crash
-        ck = torch.load(ck_path, map_location=dev, weights_only=False)
-        net.load_state_dict(ck["net"]); opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"])
-        it0, rng = ck["it"], ck["rng"]
+    it0, rng, restored = resume_checkpoint(ck_path, net, opt, sched, args, rng)
+    skipped = restored.get("skipped_steps", 0)
+    if it0:
         print(f"resumed at it {it0}", file=log, flush=True)
-    t0, skipped = time.time(), 0
+    t0 = time.time()
     for it in range(it0 + 1, args.steps + 1):
         tiles = rng.integers(0, len(train["dem"]), args.batch)
         x, y, _ = make_batch(train, tiles, draw_sources(train, tiles, rng))
@@ -274,16 +275,14 @@ def main():
         if it % 500 == 0:
             print(f"it {it} loss {loss.item():.4f} {time.time() - t0:.0f}s", file=log, flush=True)
         if it % 1000 == 0 or it == args.steps:
-            torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(), it=it, rng=rng),
-                       ck_path)
+            save_checkpoint(ck_path, net, opt, sched, it=it, rng=rng, args=args, skipped_steps=skipped)
     net.eval()
     v = evaluate(net, val, sources(val, np.random.default_rng(1), 2), dev)
     t = evaluate(net, test, sources(test, np.random.default_rng(2), 4), dev)
     r = dict(name=name, model=args.model, L=args.L, C=args.C, params_k=nparam / 1e3, steps=args.steps,
              seconds=time.time() - t0, skipped_steps=skipped, seed=args.seed, val=v, test=t)
     print(json.dumps(r), file=log, flush=True)
-    with open(out / f"{name}.jsonl", "a") as fh:
-        fh.write(json.dumps(r) + "\n")
+    write_result(out / f"{name}.jsonl", r, args)
 
 
 if __name__ == "__main__":

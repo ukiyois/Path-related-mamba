@@ -30,6 +30,10 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "explore3d")]
 
 import numpy as np
 import torch
+
+from sliding import predict_windows
+
+from experiment import adamw, prepare_run, write_result, resume_checkpoint, save_checkpoint
 import torch.nn.functional as F
 
 from vessel3d import VesselNet, pad_to
@@ -70,23 +74,8 @@ def sample(vols, coords, B, P, rng, dev):
 
 
 def predict(net, img, P, dev):
-    """Sliding windows (P^3, stride P/2), probabilities averaged: (2, ...) artery and vein."""
-    shape = img.shape
-    a = pad_to(img, P).astype(np.float32)
-    S = P // 2
-    full = [max(P, -(-(s - P) // S) * S + P) for s in a.shape]
-    x = np.zeros(full, np.float32)
-    x[:a.shape[0], :a.shape[1], :a.shape[2]] = a
-    xt = (torch.from_numpy(x)[None, None].to(dev) - 0.5) / 0.25
-    prob, cnt = torch.zeros([2] + full, device=dev), torch.zeros(full, device=dev)
-    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-        for i in range(0, full[0] - P + 1, S):
-            for j in range(0, full[1] - P + 1, S):
-                for k in range(0, full[2] - P + 1, S):
-                    p = torch.sigmoid(net(xt[:, :, i:i + P, j:j + P, k:k + P]).float())[0]
-                    prob[:, i:i + P, j:j + P, k:k + P] += p
-                    cnt[i:i + P, j:j + P, k:k + P] += 1
-    return (prob / cnt)[:, :shape[0], :shape[1], :shape[2]].cpu().numpy()
+    image = (img.astype(np.float32)[None] - 0.5) / 0.25
+    return predict_windows(net, image, P, dev, channels=2)
 
 
 def tree_distance(mask):
@@ -157,6 +146,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     name = f"{args.tag}_{args.model}_C{args.C}_L{args.L}" + (f"_seed{args.seed}" if args.seed else "")
     split = json.loads((Path(args.root) / "split.json").read_text())
+    prepare_run(out, name, args)
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     keys = tuple(args.keys.split(","))
@@ -164,18 +154,16 @@ def main():
     coords = [np.argwhere(pad_to(a, args.patch) | pad_to(v, args.patch)).astype(np.int16) for _, _, a, v in train]
     net = VesselNet(args.model, args.C, args.L, out=2).to(dev)
     nparam = sum(p.numel() for p in net.parameters())
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.01)
+    opt = adamw(net, lr=args.lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=args.steps, pct_start=0.05)
     ck_path = out / f"{name}.pt"
     log = open(out / f"{name}.log", "a")
     print(f"{name}: {nparam / 1e3:.1f}k params, {len(train)} train / {len(test)} test volumes", file=log, flush=True)
-    it0 = 0
-    if ck_path.exists():                                              # resume after a crash
-        ck = torch.load(ck_path, map_location=dev, weights_only=False)
-        net.load_state_dict(ck["net"]); opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"])
-        it0, rng = ck["it"], ck["rng"]
+    it0, rng, restored = resume_checkpoint(ck_path, net, opt, sched, args, rng)
+    skipped = restored.get("skipped_steps", 0)
+    if it0:
         print(f"resumed at it {it0}", file=log, flush=True)
-    t0, skipped = time.time(), 0
+    t0 = time.time()
     for it in range(it0 + 1, args.steps + 1):
         x, y = sample(train, coords, args.batch, args.patch, rng, dev)
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -194,14 +182,12 @@ def main():
         if it % 500 == 0:
             print(f"it {it} loss {loss.item():.4f} {time.time() - t0:.0f}s", file=log, flush=True)
         if it % 1000 == 0 or it == args.steps:
-            torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(), it=it, rng=rng),
-                       ck_path)
+            save_checkpoint(ck_path, net, opt, sched, it=it, rng=rng, args=args, skipped_steps=skipped)
     m = evaluate(net, test, args.patch, dev, args.root, tuple(args.trees.split(",")))
     r = dict(name=name, model=args.model, params_k=nparam / 1e3, train_seconds=time.time() - t0, skipped_steps=skipped,
              **m, args=vars(args))
     print(json.dumps(r), file=log, flush=True)
-    with open(out / f"{name}.jsonl", "a") as f:
-        f.write(json.dumps(r) + "\n")
+    write_result(out / f"{name}.jsonl", r, args)
 
 
 if __name__ == "__main__":

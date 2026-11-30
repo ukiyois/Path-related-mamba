@@ -144,7 +144,9 @@ def main():
     if len({path.stem for path in args.checkpoints}) != len(args.checkpoints):
         raise ValueError("Checkpoint names must be unique")
     for path in args.checkpoints:
-        net, step, mixer, width = build(path, args.device)        # architecture and width read from the run name
+        net, step, mixer, width = build(path, args.device)
+        if net.D * 4 != 192:
+            raise ValueError(f"{path} does not use the 192-pixel evaluation disparity range")
         if step != 20_000:
             raise ValueError(f"Unexpected checkpoint: {path}, {step=}")
         identity = dict(checkpoint=path.stem, sha256=hashlib.sha256(path.read_bytes()).hexdigest(),

@@ -26,45 +26,17 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "explore3d")]
 
 import numpy as np
 import torch
+
+from sliding import predict_windows
+
+from experiment import adamw, prepare_run, write_result, resume_checkpoint, save_checkpoint
 import torch.nn as nn
 import torch.nn.functional as F
 
+from blocks import Block3d, Norm3d as Norm3d
+from mixers3d import make_mixer
 
-class Norm3d(nn.Module):
-    def __init__(self, C):
-        super().__init__()
-        self.w = nn.Parameter(torch.ones(1, C, 1, 1, 1))
-
-    def forward(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(1, keepdim=True) + 1e-5) * self.w
-
-
-class Block3d(nn.Module):
-    def __init__(self, C, mixer):
-        super().__init__()
-        self.n1, self.mix, self.n2 = Norm3d(C), mixer, Norm3d(C)
-        self.ffn = nn.Sequential(nn.Conv3d(C, 2 * C, 1), nn.GELU(), nn.Conv3d(2 * C, C, 1))
-
-    def forward(self, x):
-        x = x + self.mix(self.n1(x))
-        return x + self.ffn(self.n2(x))
-
-
-def make_mixer(kind, C):
-    if kind in ("routed", "iso"):
-        from routed3d import RoutedRoesser3D
-        return RoutedRoesser3D(C, routing="learned" if kind == "routed" else "uniform")
-    if kind == "iso_ab":                        # isotropic coupling with free gates (a + 2|b| <= 1); 4 x 14 states = size of routed
-        from syn_stereo import _head_orthant_mixer
-        return _head_orthant_mixer(C, d_state=14)
-    from syn_stereo import ConvMixer, MambaMixer, RoesserMixer
-    if kind == "b0":
-        return RoesserMixer(C, False)
-    if kind == "mamba_tri":
-        return MambaMixer(C, "tri")
-    if kind == "conv":
-        return ConvMixer(C)
-    raise ValueError(kind)
+__all__ = ["Block3d", "Norm3d", "make_mixer", "VesselNet"]
 
 
 def conv_block(ci, co):
@@ -72,12 +44,12 @@ def conv_block(ci, co):
 
 
 class VesselNet(nn.Module):
-    def __init__(self, kind, C=32, L=2, out=1):
+    def __init__(self, kind, C=32, L=2, out=1, legacy=False):
         super().__init__()
         self.stem = nn.Sequential(nn.Conv3d(1, 16, 3, padding=1), nn.GELU())
         self.d1, self.d2 = nn.Conv3d(16, C, 2, stride=2), nn.Conv3d(C, 2 * C, 2, stride=2)
-        self.s1 = nn.Sequential(*[Block3d(C, make_mixer(kind, C)) for _ in range(L)])
-        self.s2 = nn.Sequential(*[Block3d(2 * C, make_mixer(kind, 2 * C)) for _ in range(L)])
+        self.s1 = nn.Sequential(*[Block3d(C, make_mixer(kind, C, legacy=legacy)) for _ in range(L)])
+        self.s2 = nn.Sequential(*[Block3d(2 * C, make_mixer(kind, 2 * C, legacy=legacy)) for _ in range(L)])
         self.u1, self.u0 = conv_block(3 * C, C), conv_block(C + 16, 16)
         self.head = nn.Conv3d(16, out, 1)
         self.out = out
@@ -127,14 +99,15 @@ def occlude3d(img, lab, centres, R, rng):
         sub[hole] = mu + rng.standard_normal(hole.sum()) * sd
     return img
 
-def sample(vols, B, P, rng, dev, occ=0, R=4, skels=None):
+def sample(vols, B, P, rng, dev, occ=0, R=4, skels=None, coords=None):
     xs, ys = [], []
     for _ in range(B):
         i = rng.integers(len(vols))
         _, img, lab = vols[i]
         img, lab = pad_to(img, P), pad_to(lab, P)
         if rng.random() < 2 / 3 and lab.any():                       # centre on a vessel voxel
-            c = np.argwhere(lab)[rng.integers(lab.sum())]
+            candidates = np.argwhere(lab) if coords is None else coords[i]
+            c = candidates[rng.integers(len(candidates))]
             lo = [int(np.clip(ci - P // 2, 0, s - P)) for ci, s in zip(c, lab.shape)]
         else:
             lo = [int(rng.integers(0, s - P + 1)) for s in lab.shape]
@@ -153,22 +126,8 @@ def sample(vols, B, P, rng, dev, occ=0, R=4, skels=None):
 
 
 def predict(net, img, P, dev):
-    shape = img.shape
-    a = pad_to(img, P).astype(np.float32)
-    S = P // 2
-    full = [max(P, -(-(s - P) // S) * S + P) for s in a.shape]
-    x = np.zeros(full, np.float32)
-    x[:a.shape[0], :a.shape[1], :a.shape[2]] = a
-    xt = (torch.from_numpy(x)[None, None].to(dev) - 0.5) / 0.25
-    prob, cnt = torch.zeros(full, device=dev), torch.zeros(full, device=dev)
-    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-        for i in range(0, full[0] - P + 1, S):
-            for j in range(0, full[1] - P + 1, S):
-                for k in range(0, full[2] - P + 1, S):
-                    p = torch.sigmoid(net(xt[:, :, i:i + P, j:j + P, k:k + P]).float())[0]
-                    prob[i:i + P, j:j + P, k:k + P] += p
-                    cnt[i:i + P, j:j + P, k:k + P] += 1
-    return (prob / cnt)[:shape[0], :shape[1], :shape[2]].cpu().numpy()
+    image = (img.astype(np.float32)[None] - 0.5) / 0.25
+    return predict_windows(net, image, P, dev)
 
 
 def direction_class(skel):
@@ -273,29 +232,29 @@ def main():
     name = f"vessel_{args.model}_C{args.C}_L{args.L}" + (f"_occ{args.occlude}r{args.occ_r}" if args.occlude else "") \
         + (f"_seed{args.seed}" if args.seed else "")
     split = json.loads((Path(args.root) / "split.json").read_text())
+    prepare_run(out, name, args)
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     train, test = load(args.root, split["train"]), load(args.root, split["test"])
+    coords = [np.argwhere(pad_to(lab, args.patch)).astype(np.int32) for _, _, lab in train]
     skels = None
     if args.occlude:
         from skimage.morphology import skeletonize
         skels = [skeletonize(lab) > 0 for _, _, lab in train]
     net = VesselNet(args.model, args.C, args.L).to(dev)
     nparam = sum(p.numel() for p in net.parameters())
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.01)
+    opt = adamw(net, lr=args.lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=args.steps, pct_start=0.05)
     ck_path = out / f"{name}.pt"
     log = open(out / f"{name}.log", "a")
     print(f"{name}: {nparam / 1e3:.1f}k params, {len(train)} train / {len(test)} test volumes", file=log, flush=True)
-    it0 = 0
-    if ck_path.exists():                                              # resume after a crash
-        ck = torch.load(ck_path, map_location=dev, weights_only=False)
-        net.load_state_dict(ck["net"]); opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"])
-        it0, rng = ck["it"], ck["rng"]
+    it0, rng, restored = resume_checkpoint(ck_path, net, opt, sched, args, rng)
+    skipped = restored.get("skipped_steps", 0)
+    if it0:
         print(f"resumed at it {it0}", file=log, flush=True)
-    t0, skipped = time.time(), 0
+    t0 = time.time()
     for it in range(it0 + 1, args.steps + 1):
-        x, y = sample(train, args.batch, args.patch, rng, dev, args.occlude, args.occ_r, skels)
+        x, y = sample(train, args.batch, args.patch, rng, dev, args.occlude, args.occ_r, skels, coords)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logit = net(x).float()
         p = torch.sigmoid(logit)
@@ -312,15 +271,13 @@ def main():
         if it % 500 == 0:
             print(f"it {it} loss {loss.item():.4f} {time.time() - t0:.0f}s", file=log, flush=True)
         if it % 1000 == 0 or it == args.steps:
-            torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(), it=it, rng=rng),
-                       ck_path)
+            save_checkpoint(ck_path, net, opt, sched, it=it, rng=rng, args=args, skipped_steps=skipped)
     m = evaluate(net, test, args.patch, dev)
     m.update(evaluate_occluded(net, test, args.patch, dev, args.occ_r))
     r = dict(name=name, model=args.model, params_k=nparam / 1e3, train_seconds=time.time() - t0, skipped_steps=skipped,
              **m, args=vars(args))
     print(json.dumps(r), file=log, flush=True)
-    with open(out / f"{name}.jsonl", "a") as f:
-        f.write(json.dumps(r) + "\n")
+    write_result(out / f"{name}.jsonl", r, args)
 
 
 if __name__ == "__main__":

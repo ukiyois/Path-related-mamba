@@ -27,9 +27,18 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "explore3d")]
 
 import numpy as np
 import torch
+
+from sliding import predict_windows
+
+from experiment import adamw, prepare_run, write_result, save_checkpoint, resume_checkpoint
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
+
+from blocks import Block2d as Block, Norm2d as Norm2d
+from mixers2d import make_mixer
+
+__all__ = ["Block", "Norm2d", "make_mixer", "ThinNet", "PlainNet"]
 
 DEFAULTS = {"drive": dict(crop=256, steps=4000), "chase": dict(crop=256, steps=4000),
             "deepcrack": dict(crop=256, steps=6000), "roads": dict(crop=256, steps=10000)}
@@ -99,60 +108,21 @@ def sample_batch(items, B, crop, rng, dev, occ=0, R=10, skels=None):
 
 
 # ----------------------------------------------------------------------------- network
-class Norm2d(nn.Module):
-    def __init__(self, C):
-        super().__init__()
-        self.w = nn.Parameter(torch.ones(1, C, 1, 1))
-
-    def forward(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(1, keepdim=True) + 1e-5) * self.w
-
-
-class Block(nn.Module):
-    def __init__(self, C, mixer):
-        super().__init__()
-        self.n1, self.mix, self.n2 = Norm2d(C), mixer, Norm2d(C)
-        self.ffn = nn.Sequential(nn.Conv2d(C, 2 * C, 1), nn.GELU(), nn.Conv2d(2 * C, C, 1))
-
-    def forward(self, x):
-        x = x + self.mix(self.n1(x))
-        return x + self.ffn(self.n2(x))
-
-
-def make_mixer(kind, C, n, layer):
-    import zoo2d_ext
-    if kind in zoo2d_ext.KINDS:
-        return zoo2d_ext.build_mixer(kind, C, n, layer)
-    if kind in ("roesser", "roesser_g2"):              # coupled layers, not released yet (local only)
-        from roesser_mixers import Roesser2D, RoesserGroups2D
-        return Roesser2D(C) if kind == "roesser" else RoesserGroups2D(C)
-    import zoo2d
-    if kind == "vmamba":
-        return zoo2d.VMambaSS2D(C)
-    if kind == "rowcol":
-        return zoo2d.RowColMamba(C)
-    if kind == "vssd":
-        return zoo2d.NonCausalSSD(C)
-    if kind == "conv":
-        return nn.Sequential(nn.Conv2d(C, C, 3, padding=1, groups=C), nn.GELU(), nn.Conv2d(C, C, 1))
-    raise ValueError(kind)
-
-
 def conv_block(ci, co):
     return nn.Sequential(nn.Conv2d(ci, co, 3, padding=1), nn.GELU(), nn.Conv2d(co, co, 3, padding=1), nn.GELU())
 
 
 class ThinNet(nn.Module):
-    def __init__(self, kind, C=32, L=2, crop=256, out=1):
+    def __init__(self, kind, C=32, L=2, crop=256, out=1, legacy=False):
         super().__init__()
         self.out = out
         self.stem = nn.Sequential(nn.Conv2d(3, 16, 3, padding=1), nn.GELU())
-        widths, chans, layer = [C, 2 * C, 4 * C], 16, 0
+        widths, chans = [C, 2 * C, 4 * C], 16
         self.down, self.stages = nn.ModuleList(), nn.ModuleList()
         for s, w in enumerate(widths):
             self.down.append(nn.Conv2d(chans, w, 2, stride=2))
             n = crop // 2 ** (s + 1)
-            self.stages.append(nn.Sequential(*[Block(w, make_mixer(kind, w, n, i)) for i in range(L)]))
+            self.stages.append(nn.Sequential(*[Block(w, make_mixer(kind, w, n, i, legacy=legacy)) for i in range(L)]))
             chans = w
         self.up = nn.ModuleList([conv_block(widths[2] + widths[1], widths[1]), conv_block(widths[1] + widths[0], widths[0]),
                                  conv_block(widths[0] + 16, 16)])
@@ -177,11 +147,11 @@ class PlainNet(nn.Module):
     vision SSMs such as Vim / PlainMamba and in cost-volume aggregators), bilinear upsampling with a full-resolution
     skip, two 3x3 convs, logits."""
 
-    def __init__(self, kind, C=64, L=6, crop=256):
+    def __init__(self, kind, C=64, L=6, crop=256, legacy=False):
         super().__init__()
         self.full = nn.Sequential(nn.Conv2d(3, 16, 3, padding=1), nn.GELU())
         self.stem = nn.Sequential(nn.Conv2d(3, C, 3, stride=2, padding=1), nn.GELU())
-        self.blocks = nn.Sequential(*[Block(C, make_mixer(kind, C, crop // 2, i)) for i in range(L)])
+        self.blocks = nn.Sequential(*[Block(C, make_mixer(kind, C, crop // 2, i, legacy=legacy)) for i in range(L)])
         self.up = conv_block(C + 16, 16)
         self.head = nn.Conv2d(16, 1, 1)
 
@@ -193,22 +163,8 @@ class PlainNet(nn.Module):
 
 # ----------------------------------------------------------------------------- evaluation
 def predict(net, img, crop, dev):
-    """sliding windows of size crop, stride crop // 2, probabilities averaged"""
-    H, W = img.shape[:2]
-    s = crop // 2
-    Hp, Wp = max(crop, -(-(H - crop) // s) * s + crop), max(crop, -(-(W - crop) // s) * s + crop)
-    x = np.zeros((Hp, Wp, 3), np.float32)
-    x[:H, :W] = img.astype(np.float32) / 255
-    x = (torch.from_numpy(x).permute(2, 0, 1)[None].to(dev) - 0.5) / 0.25
-    prob = torch.zeros(Hp, Wp, device=dev)
-    cnt = torch.zeros(Hp, Wp, device=dev)
-    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-        for y0 in range(0, Hp - crop + 1, s):
-            for x0 in range(0, Wp - crop + 1, s):
-                p = torch.sigmoid(net(x[:, :, y0:y0 + crop, x0:x0 + crop]).float())[0]
-                prob[y0:y0 + crop, x0:x0 + crop] += p
-                cnt[y0:y0 + crop, x0:x0 + crop] += 1
-    return (prob / cnt)[:H, :W].cpu().numpy()
+    image = (img.astype(np.float32).transpose(2, 0, 1) / 255 - 0.5) / 0.25
+    return predict_windows(net, image, crop, dev)
 
 
 def orientation_bins(skel):
@@ -314,6 +270,7 @@ def main():
     name = f"{args.data}_{args.model}_C{args.C}_L{args.L}" + ("_plain" if args.arch == "plain" else "") \
         + (f"_occ{args.occlude}r{args.occ_r}" if args.occlude else "") \
         + (f"_seed{args.seed}" if args.seed else "")
+    prepare_run(out, name, args)
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     train, test = load_split(args.root, args.data, "train"), load_split(args.root, args.data, "test")
@@ -323,13 +280,16 @@ def main():
         skels = [skeletonize(lab) for _, _, lab, _ in train]
     net = (PlainNet(args.model, args.C, args.L, crop) if args.arch == "plain" else ThinNet(args.model, args.C, args.L, crop)).to(dev)
     nparam = sum(p.numel() for p in net.parameters())
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.01)
+    opt = adamw(net, lr=args.lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=steps, pct_start=0.05)
     log = open(out / f"{name}.log", "a")
     print(f"{name}: {nparam / 1e3:.1f}k params, {len(train)} train / {len(test)} test images, crop {crop}, {steps} steps",
           file=log, flush=True)
-    t0, skipped = time.time(), 0
-    for it in range(1, steps + 1):
+    t0 = time.time()
+    it0, rng, restored = resume_checkpoint(out / f"{name}.pt", net, opt, sched, args, rng)
+    skipped = restored.get("skipped_steps", 0)
+    it = it0
+    for it in range(it0 + 1, steps + 1):
         x, y = sample_batch(train, args.batch, crop, rng, dev, args.occlude, args.occ_r, skels)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logit = net(x).float()
@@ -344,16 +304,18 @@ def main():
         else:
             skipped += 1
         sched.step()
+        if it % 1000 == 0:
+            save_checkpoint(out / f"{name}.pt", net, opt, sched, it=it, rng=rng, args=args, skipped_steps=skipped)
         if it % 500 == 0:
             print(f"it {it} loss {loss.item():.4f} {time.time() - t0:.0f}s", file=log, flush=True)
+    save_checkpoint(out / f"{name}.pt", net, opt, sched, it=it, rng=rng, args=args, skipped_steps=skipped)
     train_s = time.time() - t0
     m = evaluate(net, test, crop, dev)
     m.update(evaluate_occluded(net, test, crop, dev, args.occ_r))
     r = dict(name=name, data=args.data, model=args.model, params_k=nparam / 1e3, train_seconds=train_s,
              skipped_steps=skipped, **m, args=vars(args))
     print(json.dumps(r), file=log, flush=True)
-    with open(out / f"{name}.jsonl", "a") as f:
-        f.write(json.dumps(r) + "\n")
+    write_result(out / f"{name}.jsonl", r, args)
 
 
 if __name__ == "__main__":

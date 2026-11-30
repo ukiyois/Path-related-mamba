@@ -25,6 +25,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "explore3d")]
 import numpy as np
 import torch
 import torch.nn.functional as F
+from experiment import load_checkpoint, model_state, legacy_checkpoint, load_model_state
 
 from sceneflow import SceneFlow
 
@@ -55,13 +56,15 @@ def slant_texture(L, D, max_disp):
 
 def build(path, dev):
     from flying_planes import StereoNet
-    ck = torch.load(path, map_location="cpu", weights_only=False)
+    ck = load_checkpoint(path)
     name = path.stem
-    kind = re.match(r"(hourglass|routed|iso_ab|iso|roesser_b0|roesser_oh|mamba_tri|conv)", name).group(1)
-    C = int(re.search(r"_C(\d+)", name).group(1)) if "_C" in name else 32
-    net = StereoNet(kind, 192, C, 4, 256, 512)
+    config = ck.get("config", {})
+    kind = config.get("model") or re.match(r"(hourglass|routed|iso_ab|iso|roesser_b0|roesser_oh|mamba_tri|conv)", name).group(1)
+    C = config.get("C", int(re.search(r"_C(\d+)", name).group(1)) if "_C" in name else 32)
+    net = StereoNet(kind, config.get("max_disp", 192), C, config.get("L", 4), 256, 512,
+                    legacy=legacy_checkpoint(ck))
     # runs trained with --ckpt wrap the body for gradient checkpointing (sceneflow.py: body.seq); same weights
-    net.load_state_dict({k.replace("body.seq.", "body.", 1): v for k, v in ck["net"].items()})
+    load_model_state(net, model_state(ck))
     return net.to(dev).eval(), ck.get("it", 0), kind, C
 
 
@@ -96,6 +99,8 @@ def main():
         except RuntimeError as e:                               # checkpoints of an earlier StereoNet layout
             print(p.stem, "skipped:", str(e).splitlines()[0], flush=True)
             continue
+        if net.D * 4 != args.max_disp:
+            raise ValueError(f"{p} disparity range disagrees with --max_disp {args.max_disp}")
         if it < int(re.search(r"_s(\d+)", p.stem).group(1)):
             print(p.stem, "skipped: stopped at", it, flush=True)
             continue

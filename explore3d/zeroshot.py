@@ -23,6 +23,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from sceneflow import read_pfm
+from experiment import load_checkpoint, model_state, legacy_checkpoint, load_model_state
 
 REAL = ROOT / "realdata"
 
@@ -68,10 +69,14 @@ def main():
     ap.add_argument("--out", default="runs/zeroshot")
     args = ap.parse_args()
     dev = "cuda"
-    net = StereoNet(args.model, args.max_disp, args.C, 4, 256, 512).to(dev)
-    sd = torch.load(args.ckpt, map_location=dev, weights_only=False)["net"]
-    sd = {k.replace("body.seq.", "body."): v for k, v in sd.items()}  # checkpointed-body wrapper
-    net.load_state_dict(sd)
+    checkpoint = load_checkpoint(args.ckpt)
+    config = checkpoint.get("config", {})
+    if (config.get("model", args.model), config.get("C", args.C), config.get("max_disp", args.max_disp)) != \
+            (args.model, args.C, args.max_disp):
+        raise ValueError("Requested architecture disagrees with the checkpoint configuration")
+    net = StereoNet(args.model, args.max_disp, args.C, config.get("L", 4), 256, 512,
+                    legacy=legacy_checkpoint(checkpoint)).to(dev)
+    load_model_state(net, model_state(checkpoint))
     net.eval()
     eth = sorted(p for p in (REAL / "eth3d").iterdir() if (p / "disp0GT.pfm").exists())
     mbh = sorted(p for p in (REAL / "mb" / "MiddEval3" / "trainingH").iterdir() if (p / "disp0GT.pfm").exists())

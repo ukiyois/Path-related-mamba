@@ -77,6 +77,8 @@ def main():
             print(ck.stem, "already scored", flush=True)
             continue
         net, step, kind, width = build(ck, dev)
+        if net.D * 4 != 192:
+            raise ValueError(f"{ck} does not use the 192-pixel evaluation disparity range")
         if step != 20_000:
             raise ValueError(f"{ck}: stopped at step {step}")
         result = dict(checkpoint=ck.stem, mixer=kind, width=width, step=step,

@@ -29,6 +29,50 @@ what changes when the scan is coupled, covers more orthants, or routes its coupl
 Some mixers and kernels used in the experiments are not released yet; the drivers that need them stop with an
 import error until they are.
 
+## Current code protocol
+
+The learning-theory experiments share their residual blocks (`blocks.py`), mixer construction (`mixers2d.py`,
+`mixers3d.py`), overlapping-window inference (`sliding.py`) and experiment state handling (`experiment.py`).
+The current Roesser experiment variants use an ordinary zero-initialized 3x3 depthwise residual before state injection
+(3x3x3 in 3-D). Gabor filters are disabled in these factories. Historical backbone options remain available only for
+compatibility with archived models.
+
+`roesser_b0` / `b0` now use four / six independent directional axis scans. The archived baseline disabled cross-axis
+coupling but still composed a forward and reverse solve; that composition could turn within a block. Evaluation of
+archived checkpoints explicitly selects `legacy=True` to preserve their original semantics and parameter layout.
+Per-head orthants are now instance settings instead of temporary changes to a global solver.
+
+New runs carry `protocol=2` and their configuration in checkpoints and result records. Use a separate output directory
+for this protocol; the drivers reject incompatible existing outputs before training. Changes to filtering, the axis
+control and weight-decay grouping change the experiment specification, so archived scores must retain their historical
+protocol. They are not replaced by results from a code-only check.
+
+Checkpoints are written atomically and include optimizer, scheduler and random-generator states for resumption.
+SceneFlow seeds each sample by its consumed batch position, so worker prefetch does not change the resumed crop or
+augmentation sequence. Pathfinder retains both the best-validation weights and a separate last-step resume checkpoint.
+The ordinary segmentation drivers now save weights as well. Archived NumPy generator checkpoints and older convolution
+parameter paths are supported by the shared loader.
+
+The historical `b0` control and the new independent-axis control are different operators. The detailed impact audit,
+the limits of the theoretical interpretation, and a conditional six-run minimum for a new matched real-task comparison
+are in [the b0 audit](docs/b0_audit_20261130.md). A standalone CPU counterexample needs only NumPy:
+
+```text
+python -B explore3d/theory/audit_composition.py
+```
+
+Small CPU correctness checks, without data downloads or experiment training:
+
+```text
+python -B explore3d/check_refactor.py
+```
+
+Checks that require unreleased local scan modules or local task prototypes are skipped in the public checkout.
+These checks cover scan geometry, gradients, numerical normalization, checkpoint safety and resumption, shared inference,
+and the river root marker / upstream geometry. They do not establish training accuracy or GPU speed. River preparation
+now requires a topology-verified cell tree and stores upstream dependency lengths and turns; old river data must be
+regenerated explicitly before use with the corrected two-channel river driver.
+
 ## Data
 
 Nothing is stored in the repository. The preparation scripts document the sources: Neural A* planning-datasets

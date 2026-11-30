@@ -26,6 +26,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "explore3d")]
 import numpy as np
 import torch
 
+from experiment import load_checkpoint, model_state, legacy_checkpoint, load_model_state
+
 from vessel3d import VesselNet
 
 P = 96
@@ -111,12 +113,12 @@ def main():
     for ck in sorted(p for d in args.ckpts for p in Path(d).glob("pulmav_*.pt")):
         m = re.match(r"pulmav_(.+)_C(\d+)_L(\d+)(?:_seed(\d+))?$", ck.stem)
         kind, C, L, seed = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4) or 0)
-        state = torch.load(ck, map_location="cpu", weights_only=False)
+        state = load_checkpoint(ck)
         if state.get("it", 0) < 15000:
             print(ck.stem, "skipped: stopped at", state.get("it"), flush=True)
             continue
-        net = VesselNet(kind, C, L, out=2).to(dev)
-        net.load_state_dict(state["net"])
+        net = VesselNet(kind, C, L, out=2, legacy=legacy_checkpoint(state)).to(dev)
+        load_model_state(net, model_state(state))
         net.eval()
         tab_s, tab_n = np.zeros((D, T)), np.zeros((D, T))
         tree_share = 0.0
@@ -124,8 +126,8 @@ def main():
             x = ((torch.from_numpy(qd["x"]) - 0.5) / 0.25)[None, None].to(dev).requires_grad_()
             z = net(x)
             c = P // 2
-            (z[0, 0, c, c, c] - z[0, 1, c, c, c]).backward()
-            s = x.grad.abs()[0, 0].cpu().numpy()
+            gradient, = torch.autograd.grad(z[0, 0, c, c, c] - z[0, 1, c, c, c], x)
+            s = gradient.abs()[0, 0].cpu().numpy()
             s = s / max(s.max(), 1e-30)
             tree_share += s[qd["tree_mask"]].sum() / max(s.sum(), 1e-30)
             ok = qd["steps"] >= 0

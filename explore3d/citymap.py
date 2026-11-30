@@ -36,6 +36,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "explore3d")]
 import numpy as np
 import torch
 
+from experiment import adamw, prepare_run, write_result, save_checkpoint, resume_checkpoint
+
 from corridor import build
 
 FAR = 4096                                       # distance stored for walls and unreachable cells
@@ -228,18 +230,21 @@ def main():
     name = f"citymap_{args.model}_L{args.L}_C{args.C}" + (f"_seed{args.seed}" if args.seed else "")
     splits = load(args.data)
     ev = geometry_cache(args.data, splits)
+    prepare_run(out, name, args)
     torch.manual_seed(args.seed)
     net = build(args.model, args.C, args.L, 64).to(dev)
     nparam = sum(p.numel() for p in net.parameters())
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.01)
+    opt = adamw(net, lr=args.lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=args.steps, pct_start=0.05)
     free, goal, dist = (torch.from_numpy(a).to(dev) for a in splits[0])
     gen = np.random.default_rng(args.seed)
     log = open(out / f"{name}.log", "a")
     print(f"{name}: {nparam / 1e3:.1f}k params, {len(free)} training maps, {args.steps} steps", file=log, flush=True)
     t0 = time.time()
-    skipped = 0
-    for it in range(1, args.steps + 1):
+    it0, gen, restored = resume_checkpoint(out / f"{name}.pt", net, opt, sched, args, gen)
+    skipped = restored.get("skipped_steps", 0)
+    it = it0
+    for it in range(it0 + 1, args.steps + 1):
         idx = gen.integers(0, len(free), args.batch)
         ks = gen.integers(0, 8, args.batch)          # dihedral group: rotations and transposes
         f = torch.stack([dihedral(free[i], k) for i, k in zip(idx, ks)])
@@ -258,9 +263,11 @@ def main():
         else:
             opt.step()
         sched.step()
+        if it % 1000 == 0:
+            save_checkpoint(out / f"{name}.pt", net, opt, sched, it=it, rng=gen, args=args, skipped_steps=skipped)
         if it % 500 == 0:
             print(f"it {it} loss {loss.item():.5f} {time.time() - t0:.0f}s", file=log, flush=True)
-    torch.save(net.state_dict(), out / f"{name}.pt")      # weights for the gate and dependence analysis
+    save_checkpoint(out / f"{name}.pt", net, opt, sched, it=it, rng=gen, args=args, skipped_steps=skipped)
     net.eval()
     (val, _), (test, rows) = evaluate(net, splits[1], ev[1], dev), evaluate(net, splits[2], ev[2], dev)
     np.savez_compressed(out / f"{name}_queries.npz", rows=rows,
@@ -268,8 +275,7 @@ def main():
     r = dict(name=name, model=args.model, L=args.L, C=args.C, params_k=nparam / 1e3, steps=args.steps,
              seconds=time.time() - t0, skipped_steps=skipped, seed=args.seed, val=val, test=test)
     print(json.dumps(r), file=log, flush=True)
-    with open(out / f"{name}.jsonl", "a") as fh:
-        fh.write(json.dumps(r) + "\n")
+    write_result(out / f"{name}.jsonl", r, args)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "explore3d")]
 import numpy as np
 import torch
 
+from experiment import load_checkpoint, model_state, legacy_checkpoint, load_model_state
+
 from citymap import geometry_cache, load, route_geometry
 from corridor import build
 
@@ -39,8 +41,8 @@ def profile(net, free, goal, starts, dev):
     y = net(x)[:, 0]
     idx = torch.arange(k, device=dev)
     q = torch.as_tensor(starts, device=dev).long()
-    y[idx, q[:, 0], q[:, 1]].sum().backward()
-    return x.grad.abs().sum(1).cpu().numpy()
+    gradient, = torch.autograd.grad(y[idx, q[:, 0], q[:, 1]].sum(), x)
+    return gradient.abs().sum(1).cpu().numpy()
 
 
 def main():
@@ -66,8 +68,9 @@ def main():
             continue
         m = re.match(r"citymap_(.+)_L(\d+)_C(\d+)(?:_seed(\d+))?\.pt$", ck.name)
         kind, L, C, seed = m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4) or 0)
-        net = build(kind, C, L, 64).to(dev)
-        net.load_state_dict(torch.load(ck, map_location=dev))
+        state = load_checkpoint(ck)
+        net = build(kind, C, L, 64, legacy=legacy_checkpoint(state)).to(dev)
+        load_model_state(net, model_state(state))
         net.eval()
         st_t, n_t, hit_t = np.zeros(TURN_BINS), np.zeros(TURN_BINS), np.zeros(TURN_BINS)
         st_o, n_o, hit_o = np.zeros(SWITCH_BINS), np.zeros(SWITCH_BINS), np.zeros(SWITCH_BINS)

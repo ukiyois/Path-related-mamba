@@ -22,6 +22,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "explore3d"), str(ROOT 
 import numpy as np
 import torch
 
+from experiment import load_checkpoint, model_state, legacy_checkpoint, load_model_state
+
 from catchment import load
 from corridor import build
 from depend_catchment import COMPAT, FAMS, NSTATE
@@ -49,10 +51,10 @@ def main():
         model = stem.split("_L")[0].replace("flowtrace_", "")
         L = int(stem.split("_L")[1].split("_")[0])
         C = int(stem.split("_C")[1].split("_")[0])
-        net = build(model, C, L, n, in_ch=2, out_ch=1)
+        sd = load_checkpoint(ck)
+        net = build(model, C, L, n, in_ch=2, out_ch=1, legacy=legacy_checkpoint(sd))
         net[0] = torch.nn.Conv2d(2, C, 3, padding=1)
-        sd = torch.load(ck, map_location=dev, weights_only=False)
-        net.load_state_dict(sd["net"] if "net" in sd else sd)
+        load_model_state(net, model_state(sd))
         net = net.to(dev).eval()
         on = np.zeros((len(FAMS), len(BINS))); off = np.zeros_like(on); cnt = np.zeros_like(on)
         b_on, b_off, b_n = np.zeros(2), np.zeros(2), np.zeros(2)     # pair-A blind, pair-B blind

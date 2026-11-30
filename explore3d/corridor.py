@@ -27,9 +27,14 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "explore3d")]
 
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
+from experiment import adamw, prepare_run, write_result, save_checkpoint, resume_checkpoint
+import torch.nn as nn
+
+from blocks import Block2d as Block, Norm2d as Norm2d
+from mixers2d import make_mixer, ConvMix as ConvMix
+
+__all__ = ["Block", "Norm2d", "ConvMix", "make_mixer", "Mamba2D", "build", "corridors"]
 
 
 def corridors(B, n, gen, spacing=6, max_run=2, orient="main"):
@@ -142,7 +147,7 @@ class Mamba2D(nn.Module):
         elif kind == "cross":                       # rows and columns, as in VMamba
             orders = [flat.reshape(-1), flat.t().reshape(-1)]
         elif kind == "hilbert":
-            from syn_stereo import hilbert_index_3d as hilbert_index   # works for any number of axes
+            from scan_orders import hilbert_index_3d as hilbert_index
             bits = int(np.ceil(np.log2(n)))
             yy, xx = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
             h = hilbert_index(np.stack([yy.ravel(), xx.ravel()], 1), bits)
@@ -168,57 +173,9 @@ class Mamba2D(nn.Module):
         return (out / self.k).reshape(B, C, H, W)
 
 
-class ConvMix(nn.Module):
-    def __init__(self, C):
-        super().__init__()
-        self.dw = nn.Conv2d(C, C, 3, padding=1, groups=C)
-        self.pw = nn.Conv2d(C, C, 1)
-
-    def forward(self, x):
-        return self.pw(F.gelu(self.dw(x)))
-
-
-class Norm2d(nn.Module):
-    def __init__(self, C):
-        super().__init__()
-        self.w = nn.Parameter(torch.ones(1, C, 1, 1))
-
-    def forward(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(1, keepdim=True) + 1e-5) * self.w
-
-
-class Block(nn.Module):
-    def __init__(self, C, mixer):
-        super().__init__()
-        self.n1, self.mix, self.n2 = Norm2d(C), mixer, Norm2d(C)
-        self.ffn = nn.Sequential(nn.Conv2d(C, 2 * C, 1), nn.GELU(), nn.Conv2d(2 * C, C, 1))
-
-    def forward(self, x):
-        x = x + self.mix(self.n1(x))
-        return x + self.ffn(self.n2(x))
-
-
-def build(kind, C, L, n, in_ch=2, out_ch=1):
-    def mixer(layer):
-        import zoo2d_ext
-        if kind in zoo2d_ext.KINDS:                # published mixers, official code (one per scan paradigm)
-            return zoo2d_ext.build_mixer(kind, C, n, layer)
-        if kind in ("roesser", "roesser_b0", "sum4", "roesser_o2", "roesser_d2", "roesser_g2"):   # local only
-            from roesser_mixers import Roesser2D, RoesserDouble2D, RoesserGroups2D, RoesserOrthants2D
-            return {"roesser": lambda: Roesser2D(C), "roesser_b0": lambda: Roesser2D(C, coupling=False),
-                    "sum4": lambda: Roesser2D(C, variant="sum4"), "roesser_o2": lambda: RoesserOrthants2D(C),
-                    "roesser_d2": lambda: RoesserDouble2D(C), "roesser_g2": lambda: RoesserGroups2D(C)}[kind]()
-        if kind in ("vmamba", "mamba2d", "rowcol", "vssd", "attn"):
-            import zoo2d
-            return {"vmamba": lambda: zoo2d.VMambaSS2D(C), "mamba2d": lambda: zoo2d.Mamba2DMixer(C),
-                    "rowcol": lambda: zoo2d.RowColMamba(C), "vssd": lambda: zoo2d.NonCausalSSD(C),
-                    "attn": lambda: zoo2d.Attention2D(C, n)}[kind]()
-        if kind.startswith("mamba_"):
-            return Mamba2D(C, kind[6:], n)
-        if kind == "conv":
-            return ConvMix(C)
-        raise ValueError(kind)
-    return nn.Sequential(nn.Conv2d(in_ch, C, 1), *[Block(C, mixer(i)) for i in range(L)], nn.Conv2d(C, out_ch, 1))
+def build(kind, C, L, n, in_ch=2, out_ch=1, legacy=False):
+    mixers = [Block(C, make_mixer(kind, C, n, i, legacy=legacy)) for i in range(L)]
+    return nn.Sequential(nn.Conv2d(in_ch, C, 1), *mixers, nn.Conv2d(C, out_ch, 1))
 
 
 def main():
@@ -251,10 +208,11 @@ def main():
         name += f"_aug{args.aug}"
     if args.seed:
         name += f"_seed{args.seed}"
+    prepare_run(out, name, args)
     torch.manual_seed(args.seed)
     net = build(args.model, args.C, args.L, args.n).to(dev)
     nparam = sum(p.numel() for p in net.parameters())
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.01)
+    opt = adamw(net, lr=args.lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=args.steps, pct_start=0.05)
     gen = np.random.default_rng(args.seed)
     val = [sample(args.batch, np.random.default_rng(1000 + i)) for i in range(4)]
@@ -268,9 +226,11 @@ def main():
             val_by[o] = [corridors(args.batch, args.n, np.random.default_rng(1000 + i), orient=o) + [None]
                          for i in range(4)]
     t0 = time.time()
-    skipped = 0
     log = open(out / f"{name}.log", "a")
-    for it in range(1, args.steps + 1):
+    it0, gen, restored = resume_checkpoint(out / f"{name}.pt", net, opt, sched, args, gen)
+    skipped = restored.get("skipped_steps", 0)
+    it = it0
+    for it in range(it0 + 1, args.steps + 1):
         mask, src, tgt, far = (t.to(dev) for t in sample(args.batch, gen)[:4])
         if args.aug == "flip":                     # independent random flips along each axis, per sample
             fy = torch.from_numpy(gen.integers(0, 2, args.batch).astype(bool)).to(dev).view(-1, 1, 1)
@@ -291,8 +251,11 @@ def main():
         else:
             opt.step()
         sched.step()
+        if it % 1000 == 0:
+            save_checkpoint(out / f"{name}.pt", net, opt, sched, it=it, rng=gen, args=args, skipped_steps=skipped)
         if it % 500 == 0:
             print(f"it {it} loss {loss.item():.5f} {time.time() - t0:.0f}s", file=log, flush=True)
+    save_checkpoint(out / f"{name}.pt", net, opt, sched, it=it, rng=gen, args=args, skipped_steps=skipped)
     net.eval()
     K = max(args.turns, 0) + 1
 
@@ -330,8 +293,7 @@ def main():
         assert n_seg.min() > 0, "k-turn run without segment labels"
         r.update(turns=args.turns, mse_seg=[round(a / max(c, 1), 5) for a, c in zip(se_seg, n_seg)])
     print(json.dumps(r), file=log, flush=True)
-    with open(out / f"{name}.jsonl", "a") as f:
-        f.write(json.dumps(r) + "\n")
+    write_result(out / f"{name}.jsonl", r, args)
 
 
 if __name__ == "__main__":

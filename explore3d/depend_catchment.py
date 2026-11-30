@@ -25,6 +25,8 @@ import numba as nb
 import numpy as np
 import torch
 
+from experiment import load_checkpoint, model_state, legacy_checkpoint, load_model_state
+
 from catchment import load, make_batch
 from check_catchment import DY, DX
 from corridor import build
@@ -207,10 +209,10 @@ def main():
         stem = Path(ck).stem
         model = stem.split("_L")[0].replace("catchment_", "")
         L = int(stem.split("_L")[1].split("_")[0])
-        net = build(model, 64, L, n, in_ch=2, out_ch=1)
+        sd = load_checkpoint(ck)
+        net = build(model, 64, L, n, in_ch=2, out_ch=1, legacy=legacy_checkpoint(sd))
         net[0] = torch.nn.Conv2d(2, 64, 3, padding=1)
-        sd = torch.load(ck, map_location=dev, weights_only=False)
-        net.load_state_dict(sd["net"] if "net" in sd else sd)
+        load_model_state(net, model_state(sd))
         net = net.to(dev).eval()
         res = {k: {f: np.zeros((2, len(BINS))) for f in FAMS} for k in ("route", "region")}
         blind = {k: np.zeros((2, 2)) for k in ("route", "region")}    # rows: A-blind, B-blind; cols: n, hits

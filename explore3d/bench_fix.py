@@ -13,7 +13,6 @@ each 8 warm-up and 40 timed iterations (CUDA events), median of the 120; peak me
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -22,6 +21,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "explore3d")]
 
 import numpy as np
 import torch
+
+from experiment import prepare_run, write_result
 
 CASES = [("2d", "roesser", 64), ("2d", "roesser_g2", 64), ("2d", "roesser_o2", 64), ("2d", "roesser", 76), ("2d", "roesser_b0", 64),
          ("2d", "m2d_g4", 64), ("2d", "m2d_oc4", 64), ("2d", "v2dmamba", 64),
@@ -41,15 +42,13 @@ def make(task, kind, C, dev):
 
 
 def timed(fn, n):
-    ts = []
-    for _ in range(n):
-        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        a.record()
+    events = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(n)]
+    for begin, end in events:
+        begin.record()
         fn()
-        b.record()
-        torch.cuda.synchronize()
-        ts.append(a.elapsed_time(b))
-    return ts
+        end.record()
+    torch.cuda.synchronize()
+    return [begin.elapsed_time(end) for begin, end in events]
 
 
 def main():
@@ -61,54 +60,46 @@ def main():
     args = ap.parse_args()
     dev = "cuda"
     torch.backends.cudnn.benchmark = True
-    nets = {}
-    for task, kind, C in CASES:
-        net, x = make(task, kind, C, dev)
-        nets[(task, kind, C)] = (net, x, sum(p.numel() for p in net.parameters()))
-    for net, x, _ in nets.values():                 # untimed pass first: cuDNN autotuning stays out of every peak
-        net.train()
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            y = net(x)
-        y.float().mean().backward()
-        net.zero_grad(set_to_none=True)
-        net.eval()
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            net(x)
-    torch.cuda.synchronize()
-    train_ms = {k: [] for k in nets}
-    infer_ms = {k: [] for k in nets}
-    peak = {k: [0, 0] for k in nets}
+    target = Path(args.out)
+    prepare_run(target.parent, target.stem, args)
+    results = {key: dict(train=[], infer=[], peak=[0, 0]) for key in CASES}
     for _ in range(args.passes):
-        for k, (net, x, _) in nets.items():
-            def step():
+        for index, key in enumerate(CASES):
+            # One live model per measurement; initialization is repeated with the same seed.
+            torch.manual_seed(index)
+            baseline = torch.cuda.memory_allocated()
+            net, x = make(*key, dev)
+            record = results[key]
+
+            def step(net=net, x=x):
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     y = net(x)
                 y.float().mean().backward()
                 net.zero_grad(set_to_none=True)
 
-            def infer():
+            def infer(net=net, x=x):
                 with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                     net(x)
-            net.train()
-            torch.cuda.reset_peak_memory_stats()
-            timed(step, args.warmup)
-            train_ms[k] += timed(step, args.iters)
-            peak[k][0] = max(peak[k][0], torch.cuda.max_memory_allocated())
-            net.eval()
-            torch.cuda.reset_peak_memory_stats()
-            timed(infer, args.warmup)
-            infer_ms[k] += timed(infer, args.iters)
-            peak[k][1] = max(peak[k][1], torch.cuda.max_memory_allocated())
-    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+
+            for mode, fn, slot in (("train", step, 0), ("infer", infer, 1)):
+                net.train(mode == "train")
+                timed(fn, args.warmup)
+                torch.cuda.reset_peak_memory_stats()
+                record[mode] += timed(fn, args.iters)
+                record["peak"][slot] = max(record["peak"][slot], torch.cuda.max_memory_allocated() - baseline)
+            record["params"] = sum(p.numel() for p in net.parameters())
+            record["input"] = list(x.shape)
+            del step, infer, fn, net, x
     gpu = torch.cuda.get_device_name(0)
-    for k, (_, x, n) in nets.items():
-        r = dict(task=k[0], kind=k[1], C=k[2], params_k=n / 1e3, input=list(x.shape), gpu=gpu,
-                 train_ms=float(np.median(train_ms[k])), infer_ms=float(np.median(infer_ms[k])),
-                 train_peak_mib=peak[k][0] / 2 ** 20, infer_peak_mib=peak[k][1] / 2 ** 20,
-                 timed=len(train_ms[k]))
-        with open(args.out, "a") as f:
-            f.write(json.dumps(r) + "\n")
-        print(f"{k[0]} {k[1]:11s} C{k[2]:<3d} {n / 1e3:7.1f}k  train {r['train_ms']:8.2f} ms  infer {r['infer_ms']:8.2f} ms  "
+    for key, record in results.items():
+        r = dict(task=key[0], kind=key[1], C=key[2], params_k=record["params"] / 1e3,
+                 input=record["input"], gpu=gpu,
+                 train_ms=float(np.median(record["train"])), infer_ms=float(np.median(record["infer"])),
+                 train_peak_mib=record["peak"][0] / 2 ** 20, infer_peak_mib=record["peak"][1] / 2 ** 20,
+                 timed=len(record["train"]))
+        write_result(target, r, args)
+        print(f"{key[0]} {key[1]:11s} C{key[2]:<3d} {r['params_k']:7.1f}k  "
+              f"train {r['train_ms']:8.2f} ms  infer {r['infer_ms']:8.2f} ms  "
               f"peak {r['train_peak_mib']:7.0f} / {r['infer_peak_mib']:6.0f} MiB", flush=True)
 
 

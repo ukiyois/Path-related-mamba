@@ -29,6 +29,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "explore3d")]
 
 import numpy as np
 import torch
+
+from experiment import adamw, prepare_run, write_result, save_checkpoint, resume_checkpoint
 import torch.nn.functional as F
 
 from thin2d import ThinNet
@@ -135,17 +137,21 @@ def main():
     name = f"retina_av_{args.model}_C{args.C}_L{args.L}" + (f"_seed{args.seed}" if args.seed else "")
     split = json.loads((Path(args.root) / "split.json").read_text())
     train, test = load(args.root, split["train"]), load(args.root, split["test"], geometry=True)
+    prepare_run(out, name, args)
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     net = ThinNet(args.model, args.C, args.L, SIZE, out=2).to(dev)
     nparam = sum(p.numel() for p in net.parameters())
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.01)
+    opt = adamw(net, lr=args.lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=args.steps, pct_start=0.05)
     log = open(out / f"{name}.log", "a")
     print(f"{name}: {nparam / 1e3:.1f}k params, {len(train)} train / {len(test)} test images, {args.steps} steps",
           file=log, flush=True)
-    t0, skipped = time.time(), 0
-    for it in range(1, args.steps + 1):
+    t0 = time.time()
+    it0, rng, restored = resume_checkpoint(out / f"{name}.pt", net, opt, sched, args, rng)
+    skipped = restored.get("skipped_steps", 0)
+    it = it0
+    for it in range(it0 + 1, args.steps + 1):
         x, y = batch(train, rng.integers(0, len(train), args.batch), rng, dev)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logit = net(x).float()
@@ -160,14 +166,16 @@ def main():
         else:
             skipped += 1
         sched.step()
+        if it % 1000 == 0:
+            save_checkpoint(out / f"{name}.pt", net, opt, sched, it=it, rng=rng, args=args, skipped_steps=skipped)
         if it % 500 == 0:
             print(f"it {it} loss {loss.item():.4f} {time.time() - t0:.0f}s", file=log, flush=True)
+    save_checkpoint(out / f"{name}.pt", net, opt, sched, it=it, rng=rng, args=args, skipped_steps=skipped)
     train_s = time.time() - t0
     r = dict(name=name, model=args.model, params_k=nparam / 1e3, train_seconds=train_s, skipped_steps=skipped,
              **evaluate(net, test, dev), args=vars(args))
     print(json.dumps(r), file=log, flush=True)
-    with open(out / f"{name}.jsonl", "a") as f:
-        f.write(json.dumps(r) + "\n")
+    write_result(out / f"{name}.jsonl", r, args)
 
 
 if __name__ == "__main__":
