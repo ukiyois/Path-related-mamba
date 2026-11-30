@@ -4,6 +4,9 @@ Experiments on how far information can travel through multi-dimensional state-sp
 an axis-aligned, orthant or serialized scan needs to carry a signal along a path with a given number of turns, and
 what changes when the scan is coupled, covers more orthants, or routes its coupling in 3-D.
 
+Current progress and the plan for the next steps, for collaborators (in Chinese):
+[docs/status_and_plan_20261130.md](docs/status_and_plan_20261130.md).
+
 ## Layout
 
 - `explore3d/`: experiment drivers and evaluation.
