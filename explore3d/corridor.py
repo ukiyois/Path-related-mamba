@@ -198,15 +198,16 @@ class Block(nn.Module):
         return x + self.ffn(self.n2(x))
 
 
-def build(kind, C, L, n):
+def build(kind, C, L, n, in_ch=2, out_ch=1):
     def mixer(layer):
         import zoo2d_ext
         if kind in zoo2d_ext.KINDS:                # published mixers, official code (one per scan paradigm)
             return zoo2d_ext.build_mixer(kind, C, n, layer)
-        if kind in ("roesser", "roesser_b0", "sum4", "roesser_o2"):   # not released yet (local only)
-            from roesser_mixers import Roesser2D, RoesserOrthants2D
+        if kind in ("roesser", "roesser_b0", "sum4", "roesser_o2", "roesser_d2", "roesser_g2"):   # local only
+            from roesser_mixers import Roesser2D, RoesserDouble2D, RoesserGroups2D, RoesserOrthants2D
             return {"roesser": lambda: Roesser2D(C), "roesser_b0": lambda: Roesser2D(C, coupling=False),
-                    "sum4": lambda: Roesser2D(C, variant="sum4"), "roesser_o2": lambda: RoesserOrthants2D(C)}[kind]()
+                    "sum4": lambda: Roesser2D(C, variant="sum4"), "roesser_o2": lambda: RoesserOrthants2D(C),
+                    "roesser_d2": lambda: RoesserDouble2D(C), "roesser_g2": lambda: RoesserGroups2D(C)}[kind]()
         if kind in ("vmamba", "mamba2d", "rowcol", "vssd", "attn"):
             import zoo2d
             return {"vmamba": lambda: zoo2d.VMambaSS2D(C), "mamba2d": lambda: zoo2d.Mamba2DMixer(C),
@@ -217,7 +218,7 @@ def build(kind, C, L, n):
         if kind == "conv":
             return ConvMix(C)
         raise ValueError(kind)
-    return nn.Sequential(nn.Conv2d(2, C, 1), *[Block(C, mixer(i)) for i in range(L)], nn.Conv2d(C, 1, 1))
+    return nn.Sequential(nn.Conv2d(in_ch, C, 1), *[Block(C, mixer(i)) for i in range(L)], nn.Conv2d(C, out_ch, 1))
 
 
 def main():

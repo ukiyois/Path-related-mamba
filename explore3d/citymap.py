@@ -260,6 +260,7 @@ def main():
         sched.step()
         if it % 500 == 0:
             print(f"it {it} loss {loss.item():.5f} {time.time() - t0:.0f}s", file=log, flush=True)
+    torch.save(net.state_dict(), out / f"{name}.pt")      # weights for the gate and dependence analysis
     net.eval()
     (val, _), (test, rows) = evaluate(net, splits[1], ev[1], dev), evaluate(net, splits[2], ev[2], dev)
     np.savez_compressed(out / f"{name}_queries.npz", rows=rows,

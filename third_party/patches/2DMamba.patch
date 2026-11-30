@@ -1,0 +1,52 @@
+diff -ruN a/cuda_kernel/CMakeLists.txt b/cuda_kernel/CMakeLists.txt
+--- a/cuda_kernel/CMakeLists.txt
++++ b/cuda_kernel/CMakeLists.txt
+@@ -129,7 +129,7 @@
+         -DPYBIND11_COMPILER_TYPE="_gcc"
+         -DPYBIND11_STDLIB="_libstdcpp"
+         -DPYBIND11_BUILD_ABI="_cxxabi1011"
+-        -D_GLIBCXX_USE_CXX11_ABI=0
++        -D_GLIBCXX_USE_CXX11_ABI=1
+         -DTORCH_EXTENSION_NAME=${TORCH_EXTENSION}
+ )
+ 
+diff -ruN a/cuda_kernel/include/cub_compat.cuh b/cuda_kernel/include/cub_compat.cuh
+--- a/cuda_kernel/include/cub_compat.cuh
++++ b/cuda_kernel/include/cub_compat.cuh
+@@ -0,0 +1,15 @@
++// Build shim for CUDA 13 (CCCL 3): restores CUB 2 names removed in CCCL 3, with the CUB 2 semantics.
++#pragma once
++#include <cub/util_ptx.cuh>
++#ifndef CUB_MAX
++#define CUB_MAX(a, b) (((b) > (a)) ? (b) : (a))
++#endif
++#ifndef CUB_MIN
++#define CUB_MIN(a, b) (((b) < (a)) ? (b) : (a))
++#endif
++namespace cub {
++__device__ __forceinline__ unsigned int LaneId() { unsigned int r; asm("mov.u32 %0, %%laneid;" : "=r"(r)); return r; }
++__device__ __forceinline__ void CTA_SYNC() { __syncthreads(); }
++template <int LOGICAL_WARP_THREADS, int PTX_ARCH>
++__host__ __device__ __forceinline__ unsigned int WarpMask(unsigned int warp_id) { return WarpMask<LOGICAL_WARP_THREADS>(warp_id); }
++}
+diff -ruN a/cuda_kernel/include/selective_scan/selective_scan_bwd_kernel.cuh b/cuda_kernel/include/selective_scan/selective_scan_bwd_kernel.cuh
+--- a/cuda_kernel/include/selective_scan/selective_scan_bwd_kernel.cuh
++++ b/cuda_kernel/include/selective_scan/selective_scan_bwd_kernel.cuh
+@@ -1465,13 +1465,15 @@
+                             {
+                                 if constexpr (kIsVariableB)
+                                 {
+-                                    dB_cur[gy * params.width + gx] += dB_vals[yy][xx];
++                                    if constexpr (!kIsComplex) { gpuAtomicAdd(dB_cur + gy * params.width + gx, dB_vals[yy][xx]); }  // atomic: blocks of different channels share B and C
++                                    else { dB_cur[gy * params.width + gx] += dB_vals[yy][xx]; }
+                                     // gpuAtomicAdd(dB_cur + i * kNThreads, dB_vals[i]);
+                                 }
+ 
+                                 if constexpr (kIsVariableC)
+                                 {
+-                                    dC_cur[gy * params.width + gx] += dC_vals[yy][xx];
++                                    if constexpr (!kIsComplex) { gpuAtomicAdd(dC_cur + gy * params.width + gx, dC_vals[yy][xx]); }  // atomic: blocks of different channels share B and C
++                                    else { dC_cur[gy * params.width + gx] += dC_vals[yy][xx]; }
+                                     // gpuAtomicAdd(dC_cur + i * kNThreads, dC_vals[i]);
+                                 }
+                             }

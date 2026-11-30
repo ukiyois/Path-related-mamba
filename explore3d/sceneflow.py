@@ -101,6 +101,15 @@ def evaluate(net, ds, n, max_disp, dev):
     return {k: v / max(cnt, 1) for k, v in tot.items()}
 
 
+def disparity_loss(prediction, disparity, max_disp):
+    valid = (disparity > 0) & (disparity < max_disp)
+    # Avoid the CUDA indexing backward's sparse scatter and radix sort.
+    prediction = torch.where(valid, prediction.float(), 0)
+    disparity = torch.where(valid, disparity, 0)
+    error = F.smooth_l1_loss(prediction, disparity, reduction="sum")
+    return error / valid.sum().clamp_min(1)
+
+
 def main():
     from flying_planes import StereoNet
     ap = argparse.ArgumentParser()
@@ -153,7 +162,11 @@ def main():
     ck_path = out / f"{name}.pt"                          # resume after a crash (saved every 1000 steps)
     if ck_path.exists():
         ck = torch.load(ck_path, map_location=dev, weights_only=False)
-        net.load_state_dict(ck["net"]); opt.load_state_dict(ck["opt"])
+        wrapped = any(k.startswith("body.seq.") for k in net.state_dict())   # --ckpt wraps the body; same weights
+        sd = {k.replace("body.seq.", "body.", 1): v for k, v in ck["net"].items()}
+        if wrapped:
+            sd = {("body.seq." + k[5:] if k.startswith("body.") else k): v for k, v in sd.items()}
+        net.load_state_dict(sd); opt.load_state_dict(ck["opt"])
         it = ck["it"]
         if "sched" in ck:
             sched.load_state_dict(ck["sched"])
@@ -166,8 +179,7 @@ def main():
             L, R, D = L.to(dev, non_blocking=True), R.to(dev, non_blocking=True), D.to(dev, non_blocking=True)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 pred = net(L, R)
-            valid = (D > 0) & (D < args.max_disp)
-            loss = F.smooth_l1_loss(pred.float()[valid], D[valid])
+            loss = disparity_loss(pred, D, args.max_disp)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)

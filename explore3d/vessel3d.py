@@ -54,6 +54,9 @@ def make_mixer(kind, C):
     if kind in ("routed", "iso"):
         from routed3d import RoutedRoesser3D
         return RoutedRoesser3D(C, routing="learned" if kind == "routed" else "uniform")
+    if kind == "iso_ab":                        # isotropic coupling with free gates (a + 2|b| <= 1); 4 x 14 states = size of routed
+        from syn_stereo import _head_orthant_mixer
+        return _head_orthant_mixer(C, d_state=14)
     from syn_stereo import ConvMixer, MambaMixer, RoesserMixer
     if kind == "b0":
         return RoesserMixer(C, False)

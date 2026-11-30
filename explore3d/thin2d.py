@@ -123,6 +123,9 @@ def make_mixer(kind, C, n, layer):
     import zoo2d_ext
     if kind in zoo2d_ext.KINDS:
         return zoo2d_ext.build_mixer(kind, C, n, layer)
+    if kind in ("roesser", "roesser_g2"):              # coupled layers, not released yet (local only)
+        from roesser_mixers import Roesser2D, RoesserGroups2D
+        return Roesser2D(C) if kind == "roesser" else RoesserGroups2D(C)
     import zoo2d
     if kind == "vmamba":
         return zoo2d.VMambaSS2D(C)

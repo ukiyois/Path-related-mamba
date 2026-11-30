@@ -12,6 +12,9 @@ ground-truth vessel voxels (the larger of the two probabilities), overall and by
 the root of its tree (its thickest part: distance transform >= 0.8 of the maximum).
 
   python explore3d/pulmav.py --model routed
+The same protocol on hepatic portal / hepatic veins (HVM, contrast CT; explore3d/data/prep_hvm.py):
+  python explore3d/pulmav.py --model routed --root /data/datasets/hvm --keys pv,hv --trees portal,hepatic --tag hepav \
+      --out runs/hvm
 """
 from __future__ import annotations
 
@@ -36,11 +39,11 @@ GEO_BINS = (0, 32, 64, 96, 128)                 # mm along the vessel from the r
 GEO_NAMES = ("0-32", "32-64", "64-96", "96-128", "128+", "unreached")
 
 
-def load(root, names):
+def load(root, names, keys=("art", "vein")):
     vols = []
     for n in names:
         z = np.load(Path(root) / f"{n}.npz")
-        vols.append((n, z["img"], z["art"].astype(bool), z["vein"].astype(bool)))
+        vols.append((n, z["img"], z[keys[0]].astype(bool), z[keys[1]].astype(bool)))
     return vols
 
 
@@ -109,7 +112,7 @@ def geodesic(root, name, art, vein):
     return z["art"].astype(np.float32), z["vein"].astype(np.float32)
 
 
-def evaluate(net, vols, P, dev, root):
+def evaluate(net, vols, P, dev, root, trees=("artery", "vein")):
     tp, fp, fn = np.zeros(2), np.zeros(2), np.zeros(2)
     hit, tot = np.zeros(len(GEO_NAMES)), np.zeros(len(GEO_NAMES))
     net.eval()
@@ -127,9 +130,10 @@ def evaluate(net, vols, P, dev, root):
             np.add.at(tot, b, 1)
     net.train()
     dice = 2 * tp / np.maximum(2 * tp + fp + fn, 1)
-    return dict(dice_artery=float(dice[0]), dice_vein=float(dice[1]), av_accuracy=float(hit.sum() / tot.sum()),
-                av_accuracy_by_geodesic_mm={n: dict(n=int(t), acc=float(h / max(t, 1)))
-                                            for n, h, t in zip(GEO_NAMES, hit, tot)})
+    return {f"dice_{trees[0]}": float(dice[0]), f"dice_{trees[1]}": float(dice[1]),
+            "av_accuracy": float(hit.sum() / tot.sum()),
+            "av_accuracy_by_geodesic_mm": {n: dict(n=int(t), acc=float(h / max(t, 1)))
+                                           for n, h, t in zip(GEO_NAMES, hit, tot)}}
 
 
 def main():
@@ -144,15 +148,19 @@ def main():
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="runs/pulmav")
+    ap.add_argument("--keys", default="art,vein", help="npz keys of the two trees (HVM: pv,hv)")
+    ap.add_argument("--trees", default="artery,vein", help="their names in the metrics (HVM: portal,hepatic)")
+    ap.add_argument("--tag", default="pulmav", help="run-name prefix (HVM: hepav)")
     args = ap.parse_args()
     dev = "cuda"
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    name = f"pulmav_{args.model}_C{args.C}_L{args.L}" + (f"_seed{args.seed}" if args.seed else "")
+    name = f"{args.tag}_{args.model}_C{args.C}_L{args.L}" + (f"_seed{args.seed}" if args.seed else "")
     split = json.loads((Path(args.root) / "split.json").read_text())
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    train, test = load(args.root, split["train"]), load(args.root, split["test"])
+    keys = tuple(args.keys.split(","))
+    train, test = load(args.root, split["train"], keys), load(args.root, split["test"], keys)
     coords = [np.argwhere(pad_to(a, args.patch) | pad_to(v, args.patch)).astype(np.int16) for _, _, a, v in train]
     net = VesselNet(args.model, args.C, args.L, out=2).to(dev)
     nparam = sum(p.numel() for p in net.parameters())
@@ -188,7 +196,7 @@ def main():
         if it % 1000 == 0 or it == args.steps:
             torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(), it=it, rng=rng),
                        ck_path)
-    m = evaluate(net, test, args.patch, dev, args.root)
+    m = evaluate(net, test, args.patch, dev, args.root, tuple(args.trees.split(",")))
     r = dict(name=name, model=args.model, params_k=nparam / 1e3, train_seconds=time.time() - t0, skipped_steps=skipped,
              **m, args=vars(args))
     print(json.dumps(r), file=log, flush=True)

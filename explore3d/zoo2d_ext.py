@@ -14,6 +14,7 @@ One representative per scan paradigm (the path-family zoo):
   m2d         Mamba2D M2DBlock        released "2D_local" mixer, TL / BR sweeps on even / odd layers  Mamba2D
   m2d_g/_oc   two half-width M2DBlocks; _oc sweeps the second group on the W-flipped map
   m2d_g4/_oc4 four quarter-width M2DBlocks; _oc4 flips them by none / W / H / H+W: all four orthants in every layer
+  v2dmamba    2DMamba SS2D            2-D selective scan (row then column) from the TL and BR corners  2DMamba
 The selective scan runs on mamba_ssm's CUDA kernel (selective_scan_cuda) through each repository's own fallback
 path; GrootV needs its tree_scan extension (third-party/TreeScan, python setup.py build_ext --inplace).
 Each process builds one kind: LocalMamba and EfficientVMamba both ship a top-level package called `lib`.
@@ -171,6 +172,24 @@ def mamba2d(C, layer=0, groups=1, flip=False):
     return M2D()
 
 
+# ----------------------------------------------------------------------------- 2-D selective scan (row then column)
+def v2dmamba(C):
+    """2DMamba's SS2D with its 2-D selective scan kernel (2DMamba/cuda_kernel -> v2dmamba_scan/pscan.so), released
+    2DVMamba-T settings (d_state 1, ssm_ratio 1, forward type v05_noz, channel-first, USE_V2D). The four cross-scan
+    orders are row- and column-major from the top-left corner and their reversals from the bottom-right corner; each
+    is one 2-D scan over the grid."""
+    sys.path.insert(0, str(BASE / "2DMamba"))                       # package v2dmamba_scan (pscan.so)
+    ssd = _pkg("v2d_models", BASE / "2DMamba/2DVMamba/classification/models", "mamba2.ssd_minimal")
+    for m in ("classification", "classification.models", "classification.models.mamba2"):
+        sys.modules.setdefault(m, types.ModuleType(m))
+    sys.modules["classification.models.mamba2.ssd_minimal"] = ssd     # csm_triton imports it by its repo path
+    vm = _pkg("v2d_models", BASE / "2DMamba/2DVMamba/classification/models", "vmamba")
+    op = vm.SS2D(d_model=C, d_state=1, ssm_ratio=1.0, dt_rank="auto", d_conv=3, conv_bias=False,
+                 forward_type="v05_noz", channel_first=True, use_v2d=True)
+    op.forward_core = partial(op.forward_core, force_fp32=True)      # the 2-D kernel takes fp32 / fp16, not bf16
+    return op
+
+
 # ----------------------------------------------------------------------------- shifted-window attention
 def swin(C, n, layer=0, window=8, heads=4):
     from timm.models.swin_transformer import SwinTransformerBlock
@@ -211,7 +230,7 @@ class GatedCNN(nn.Module):
 
 
 KINDS = ("zigzag", "localmamba", "effvmamba", "msvmamba", "quadmamba", "defmamba", "grootv", "swin", "swin16", "mambaout",
-         "m2d", "m2d_g", "m2d_oc", "m2d_g4", "m2d_oc4")
+         "m2d", "m2d_g", "m2d_oc", "m2d_g4", "m2d_oc4", "v2dmamba")
 
 
 def build_mixer(kind, C, n, layer=0):
@@ -245,6 +264,8 @@ def build_mixer(kind, C, n, layer=0):
         return mamba2d(C, layer, groups=4)
     if kind == "m2d_oc4":                               # all four sweep orthants in every layer
         return mamba2d(C, layer, groups=4, flip=True)
+    if kind == "v2dmamba":
+        return v2dmamba(C)
     raise ValueError(kind)
 
 

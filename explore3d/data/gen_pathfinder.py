@@ -30,9 +30,13 @@ def run(job):
             a = ((a - lo) / (hi - lo if hi > lo else 1) * 255).round().astype(np.uint8)
         Image.fromarray(a).save(path)
     snakes2._imsave = imsave
-    circle = snakes2.draw_circle                                # scipy.misc.imresize returned 0..255 uint8; the
-    snakes2.draw_circle = lambda *a: circle(*a) * 255.0          # repository's float replacement returns 0..1, and the
-                                                                # caller divides markers by 255 -> invisible markers
+    # scipy.misc.imresize returned 0..255 uint8; the repository's float replacement returns 0..1, and the caller divides
+    # markers by 255 -> invisible markers. Wrap the original once: a Pool worker runs several batches, and wrapping the
+    # already-wrapped function again scales markers by 255^2 and blacks out the curves (batches 48-49 of 11-21).
+    if not hasattr(snakes2, "_draw_circle_orig"):
+        snakes2._draw_circle_orig = snakes2.draw_circle
+    circle = snakes2._draw_circle_orig
+    snakes2.draw_circle = lambda *a: circle(*a) * 255.0
     np.random.seed(1000 + bid)
     import random
     random.seed(1000 + bid)
@@ -61,6 +65,7 @@ def run(job):
 if __name__ == "__main__":
     out, window, cl, n, nb = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
     procs = int(sys.argv[6]) if len(sys.argv) > 6 else 32
+    only = [int(b) for b in sys.argv[7].split(",")] if len(sys.argv) > 7 else range(nb)   # regenerate selected batches
     with Pool(procs) as p:
-        for bid in p.imap_unordered(run, [(out, window, cl, n, b) for b in range(nb)]):
+        for bid in p.imap_unordered(run, [(out, window, cl, n, b) for b in only]):
             print("batch", bid, "done", flush=True)
