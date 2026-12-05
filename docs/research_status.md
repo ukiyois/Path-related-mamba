@@ -197,27 +197,75 @@ $P(\epsilon)/P(1)=\mathbb E[\epsilon^K]\le\epsilon^\kappa$；带符号向量及�
 
 ### 从合成到真实及通用 CV：可达到的任务信息前沿
 
-任意联合输入分布、任意平方可积目标 Y，现将输入生成的顺序、树和其他控制输出 Z 一起计算。
+条件于已训练参数后，对任意训练算法再取平均，下面的恒等式保持成立。
+输入联合分布任意；将输入生成的顺序、树和其他控制输出 Z 一起计算。
+分析背景和查询为 C，F 包含实际送给 head 的全部输入。分析固定 C 不会自动把 C 提供给 head。
 先在原始 product payload domain 上冻结程序的 Z，再求其余完整计算支路的 reach $\mathcal A_L(C,Z)$；
 其余连续门控的计算支路全部保留。冻结程序输入与在 $Z=z$ 的条件分布上限制坐标变化是两回事。
 令 $I_p=\mathbf1_{\{p\in\mathcal A_L(C,Z)\}}$，控制—载体记录为
 $T_L=(Z,(I_p,I_pX_p)_p)$，同时记录所选位置和数值。
-实际特征 F 是 $(C,T_L)$ 的函数。记 $m_T=\mathbb E[Y\mid C,T_L],m_F=\mathbb E[Y\mid C,F]$，完整误差精确为
+实际特征 F 是 $(C,T_L)$ 的函数。对平方可积目标 Y，记
+$m_T=\mathbb E[Y\mid C,T_L],m_F=\mathbb E[Y\mid F]$，完整误差精确为
 
 $$
-\mathbb E(Y-f(C,F))^2
+\mathbb E(Y-f(F))^2
 =\mathbb E\operatorname{Var}(Y\mid C,T_L)
- +\mathbb E|m_T-m_F|^2+\mathbb E|m_F-f(C,F)|^2.
+ +\mathbb E|m_T-m_F|^2+\mathbb E|m_F-f(F)|^2.
 $$
 
 依次是尚未供给的目标信息、实际特征压缩掉的信息、读出误差；两次条件正交投影给出恒等式。
-它同时计算控制配置只被查询部分观察的情形；即使控制支路已使原始源在布尔图上可达，仍能给出非零信息误差。
-固定几何时 Z 属于 C，便还原原来的 reachable-input 前沿。
+实际最优 read-out 达到 reach floor，当且仅当 $m_T$ 可由 F 确定；无需恢复全部源或全部控制配置。
+背景未送到 head、控制只被部分观察，都进入同一个压缩项。
+直接给 head 增加 C 的精确收益为 $\mathbb E|\mathbb E[Y\mid C,F]-\mathbb E[Y\mid F]|^2$。
+固定扫描配置时 Z 属于 C，便还原原来的 reachable-input 前沿。
 共享正载体传输入值/indicator，加 reference，N 个标量用 2N+1 lanes 恢复已可达输入并达到它，
 包括 common affine/RMS normalization。
+查询索引也可用既有 residual 的三条 identity lanes 保留，入口列和出口行同时关闭其混合，
+经 common affine normalization 后用本组 reference 比例恢复；head 不必免费获得查询坐标。
 嵌套记录下，新增供给的精确价值仍是前后条件均值之差的平方期望。
 若 $B_L=\mathbb E|m_T-m_F|^2$，实际最优解码误差的层间改善为
 “新增供给的信息 $+B_L-B_{L+1}$”；传播进步与保留信息的变化进入同一等式。
+
+同一 Bayes 风险分解现在同时覆盖真实任务的交叉熵和分类错误率。
+有限类别下令 $p_T=P(Y=\cdot\mid C,T_L)$、$p_F=P(Y=\cdot\mid F)$，则
+
+$$
+\mathbb E[-\log q_Y(F)]
+=H(Y\mid C,T_L)+\mathbb E D_{\rm KL}(p_T\|p_F)+\mathbb E D_{\rm KL}(p_F\|q(F)).
+$$
+
+压缩项恰为 $I(Y;C,T_L\mid F)$；达到 reach floor 当且仅当完整 reachable posterior 可由 F 确定。
+门控选择性的 next-axis entropy 也是同一 Bayes 计算在单次转移上的实例。
+增加 C 的精确 log-loss 收益是 $I(Y;C\mid F)$。对于准确率，只需 F 能给出一个几乎处处同时最大化
+$p_T$ 的类别；完整 posterior 可以继续改善而最优类别不变。
+二分类有完整的紧区间。令 r、s 分别为 F 与 $(C,T_L)$ 的最优分类错误率，$0\le s\le r\le1/2$，
+I 为上述 log-loss 改善，则
+
+$$
+2r\!\left[\log2-h\!\left(\frac{s}{2r}\right)\right]
+\le I\le h(r)-2s\log2.
+$$
+
+$h(t)=-t\log t-(1-t)\log(1-t)$，r=0 时两端为零。
+上下边界及中间每一点均有有限联合分布取等，且可用公开的互补标记保持标签先验平衡。
+证明使用条件 entropy、一个单调比值和透视形式的 Jensen，再给出两种明确 posterior 分裂构造；
+其 entropy/error 基础引用 [Feder–Merhav 1994](https://doi.org/10.1109/18.272494)。
+s=r 时仍允许 $I\in[0,h(r)-2r\log2]$，把准确率饱和与 posterior 信息改善区分为精确数学量。
+
+不同已训练模型的特征也不需要嵌套。取共同分析观测 $W=(F_0,F_1)$，
+$m_i=\mathbb E[Y\mid F_i],m_W=\mathbb E[Y\mid W]$，则其最优风险之差为
+
+$$
+R_{\rm sq}^*(F_0)-R_{\rm sq}^*(F_1)
+=\mathbb E|m_W-m_0|^2-\mathbb E|m_W-m_1|^2,
+$$
+
+$$
+R_{\log}^*(F_0)-R_{\log}^*(F_1)
+=I(Y;F_1\mid F_0)-I(Y;F_0\mid F_1).
+$$
+
+实际 head 再加双方读出 excess risk 的差。不同 mixer、尺度和宽度的比较因而同时计入双方提供的信息。
 
 对一般目标，局部已知信息为 S、控制器观察 $(S,X)$ 时，令 $\mu=\mathbb E[Y\mid S,X]$。
 K 个可观察控制码的精确最优 MSE 为
@@ -226,6 +274,12 @@ $\mathbb E\operatorname{Var}(Y\mid S,X)+\mathbb E D_K(\mathcal L(\mu\mid S))$，
 先求目标条件均值再量化；其经典基础为 [Wolf–Ziv 1970](https://doi.org/10.1109/TIT.1970.1054469)，
 普通输入选序扫描的常量探针可实际读出任意 K 个码，不必外部把控制索引提供给查询。
 局部线索已确定条件均值时，$\mu\mid S$ 退化，K=1 的额外代价也为零；尚未解释的目标变化才需要传递。
+有限类别下同一观察码预算的精确 log-loss 最优值为
+$H(Y\mid S,X)+\mathbb E D_K^{\rm KL}(\mathcal L(p\mid S))$，$p=P(Y=\cdot\mid S,X)$，
+$D_K^{\rm KL}(P)=\inf_{q_1,\ldots,q_K}\mathbb E_P\min_jD_{\rm KL}(p\|q_j)$。
+每个码的最优中心是该单元的平均 posterior，最近中心分配取等；其经典 KL centroid 基础为
+[Banerjee et al. 2005](https://www.jmlr.org/papers/v6/banerjee05b.html)。
+现有 strict scan 的常量 helper 探针同时实现两种任务码，S 为实际提供给控制器和 head 的局部信息。
 
 传播衰减与实际读出预算现已接成一条无额外噪声的精确曲线。
 均匀源 $[-a,a]$ 下，冻结每个控制配置后的完整 feature map 有 source Lipschitz 上界 $b_z$；
@@ -300,10 +354,12 @@ $\lceil[\log_2(a^2/(3\varepsilon))]_+/(2m)\rceil$。
 各阶段分配不同比特方格、原有 residual 的独立探针对保留已读码即可取等；
 正的模拟源路径则直接复制连续值，消除有限码失真项。
 
-实际压缩特征 F 的任务逆模量为
-$\omega_C(r)=\sup_{\|F(x)-F(x')\|\le r}|t_C(x)-t_C(x')|$。
-有界标量目标在特征分辨率 $\nu$ 下的最优 worst-case 平方误差恰为 $\omega_C(2\nu)^2/4$，
-兼容目标范围中点给出达到它的读出。完整选择性 Jacobian 沿源曲线积分，连同配置切换的真实两侧增量，
+实际压缩特征 F 的全局任务逆模量为
+$\omega(r)=\sup_{\|F(x)-F(x')\|\le r}|t(x)-t(x')|$，x 同时计入变化的背景与 payload；
+背景仅在实际送给 head 时才追加到 F。它包含不同背景之间的特征混淆。
+任意实值标量目标在特征分辨率 $\nu$ 下的最优 worst-case 平方误差恰为 $\omega(2\nu)^2/4$，
+允许最优值为无限。有限模量时用兼容目标范围中点取等，无限时任意大的双点混淆证明误差无限。
+固定 C 的模量为域限制 $\omega_C\le\omega$。完整选择性 Jacobian 沿源曲线积分，连同配置切换的真实两侧增量，
 给出可计算的区分度/误差界；tie-point 的孤立取值也已计入。
 这是读出稳定性，不新增训练扰动。
 源 $[-a,a]$、完整导数范数至多 B 时，下界 $\min(a^2,\nu^2/B^2)$ 由线性载体取等。
@@ -340,9 +396,15 @@ $\|a\|\le\sqrt nG(d-1)^{-k}$。达到相对误差 δ 必须有
 $L_f\sqrt nG\ge(1-\sqrt\delta)(d-1)^k$，并有匹配构造；routing 去掉这一指数代价。
 完整非线性模型用完整 selective Jacobian 替代线性载体系数界。
 
-高斯线性混源的闭式保留为可计算特例：后验协方差
-$vI-v^2A^\top(vAA^\top+\Sigma)^\dagger A$ 覆盖奇异干扰；
-正定干扰由白化载体的奇异值决定，无干扰时总误差为 $v(r-\operatorname{rank}A)$。
+高斯线性混源推广到任意半正定 prior covariance、非零均值与背景偏置：
+$U\mid C\sim\mathcal N(\mu_C,\Gamma_C)$，$Z=b_C+A_CU+V$，则 component 后验协方差为
+$E(C)=\Gamma_C-\Gamma_CA_C^\top(A_C\Gamma_CA_C^\top+\Sigma_C)^\dagger A_C\Gamma_C$。
+背景未给 head 时，实际最优误差还精确加上
+$\mathbb E\|m_C(Z)-\mathbb E[m_C(Z)\mid Z]\|^2$，其中 $m_C$ 是该 component 的后验均值；
+实际协方差为 $\mathbb E[E(C)\mid Z]+\operatorname{Cov}(m_C(Z)\mid Z)$。
+这统一了奇异 prior/干扰、仿射变化与未观察到的控制/背景；相反增益的两个 noiseless component 各自可完全恢复，
+未读出增益符号时的实际 MSE 仍恰为源方差。
+各向同性特例 $\Gamma=vI$ 下，正定干扰由白化载体奇异值决定，无干扰 component 误差为 $v(r-\operatorname{rank}A)$。
 单 sweep/唯一细路径上的 n 个各向同性特征在 gain≤G、$\Sigma\succeq\sigma^2I$ 时达到紧界
 $\mathrm{MSE}/v\ge[1+(vnG^2/\sigma^2)(d-1)^{-2k}]^{-1}$。
 一般多路径先计算完整 profile/特征区分度，再进入同一个恢复框架。
@@ -448,7 +510,7 @@ protocol 2 与旧协议隔离，旧权重评估显式用 legacy=True；新 b0 �
 
     python -B explore3d/theory/check_propagation_laws.py
 
-32 组检查全部通过，最近一次全量耗时 28.843 秒：
+36 组检查全部通过，最近一次全量耗时 35.360 秒：
 800 个正标量精确深度；有限 stencil 依赖；8963 个尺度/offset/初始相位案例；
 7680 个完整选择性 value/tangent 前沿；2304 个异构 block 与 1152 个无 margin 边界案例；
 96 个真实非线性递归的复数导数阶，包含分数及无理数价格；多路径增益/概率/变分式与 KL 分解；正矩阵 resolvent；
@@ -481,10 +543,21 @@ common RMS/affine normalization 的输入恢复、相关输入的任务信息增
 240 套正载体计算核验精确接缝集合，覆盖单位/非单位步长、不均匀边和空 phase；
 1440 个方向预算核对完整 raw 组合、masked 组合、局部混合和实际可达进度；
 全开、全闭、单个结构点和单个墙点均显式检查入口/出口 mask 与外侧残差。
+本轮增加 48 套实际观测的平方/交叉熵/分类风险分解与取等条件、隐含背景的精确代价、嵌套观测增量，
+24 套非嵌套 encoder 的双向信息比较，以及 Y=C、Y=CU 的明确隐藏背景案例。
+35 套二分类 r/s 组合逐项验证上下边界、平衡先验的互补标记和中间混合取等，
+另用 300 套独立联合分布检查整个区间；s=r 的非零信息收益也单独核对。
+16 套二/三分类 posterior 码预算比较全部编码器、独立候选中心搜索与实际 helper scan 的读出，
+包括确定标签、空码单元、有限概率平滑和 K=1/K=4 两端。
+查询标记的三条 residual identity lanes 再经 6 阶段 common RMS/LN 检查，恢复查询索引及全部已达源。
+另有 81 套一般半正定 prior/干扰与非零均值的独立潜变量投影核验；
+27 套相反增益背景用联合 Gaussian 积分核对 component 误差与隐藏背景代价，
+5 套不同均值、偏置、方差的 Gaussian mixture 用独立 prior×likelihood 积分核对后验；
+96 套特征分辨率检查比较全局逆模量与直接兼容目标区间，包含跨背景混淆与实际提供背景码两种情况。
 有限检查用于找反例与回归，完整数学证明另写入本地稿。
 
-本地稿已同步主文与证明，历史表图未改数值。正文和 Impact Statement 保持 8 页，全文 50 页；
-最终编译通过，零 overfull、零未定义引用。50 页重新渲染，新增公式/证明与主文页面另作放大检查。
+本地稿已同步主文与证明，历史表图未改数值。正文和 Impact Statement 保持 8 页，全文 52 页；
+最终编译通过，零 overfull、零未定义引用。52 页重新渲染，新增公式/证明与主文页面另作放大检查。
 ICML 空脚注 anchor 的既有提示保留，不影响公式、引用或排版。
 旧工作笔记和备份不再作为当前定理入口。
 窗口精确公式、截面容量章节、scatter/gather 分叉、视频及新读写架构均未重新扩入主线。
@@ -499,8 +572,12 @@ ICML 空脚注 anchor 的既有提示保留，不影响公式、引用或排版�
 本轮已重新核对主定理的 product-domain 依赖、正载体/归一化取等、generic 首项、显式 sweep 覆盖、
 增益—选择性分解、有限 logit 最优值和严格阶段组合。
 完成了实数价格的统一闭合证明、精确接缝进度和整个网格上的 mask/残差关系修正。
-下一步优先审查多源任务中实际读出能观察的信息：分析时固定的全局背景与真正提供给 head 的输入，
-应在同一条件投影中精确计账，并核对一般任务的最优误差与现有真实任务映射。
+本轮又完成实际 head 观测下的三项精确风险、均值/posterior/共同最优决策的必要充分条件，
+二分类信息—准确率的完整可达区间、非嵌套模型比较和 posterior 控制码的最优失真。
+恢复定理也已统一到完整实际观测：全局逆模量包含跨背景混淆，任意半正定 Gaussian component
+与其混合背景的精确误差由同一条件投影证明覆盖。
+下一步进入全稿验收：逐一追溯主文结论的定义、证明、达到构造与实际算子，
+核对合成—已有真实任务—通用 CV 的定量连接，并合并重复表述。
 
 1. 以完整计算的传播 profile 为主轴重推全稿，核对控制依赖、连续选择性、多个源和逐层组合。
    将“能否到达、到达多少、需要多少层和资源”写成相互兼容的精确结论，补齐上下界之间的每个构造。

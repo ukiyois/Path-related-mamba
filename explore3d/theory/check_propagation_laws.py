@@ -109,6 +109,24 @@ def entropy(p):
     return -float(np.sum(p[positive] * np.log(p[positive])))
 
 
+def posterior_kl(p, q):
+    """Finite-label relative entropy, including zero-probability faces."""
+    p, q = np.asarray(p), np.asarray(q)
+    positive = p > 0
+    if np.any(q[positive] <= 0):
+        return math.inf
+    return float(np.sum(p[positive] * np.log(p[positive] / q[positive])))
+
+
+def finite_posterior(keys, labels, weights, classes):
+    """Conditional label law from explicit finite joint atoms."""
+    counts = {}
+    for key, label, weight in zip(keys, labels, weights):
+        counts.setdefault(key, np.zeros(classes))[label] += weight
+    probabilities = {key: value / value.sum() for key, value in counts.items()}
+    return np.array([probabilities[key] for key in keys])
+
+
 ORDER_INF = 10 ** 7
 
 
@@ -1008,6 +1026,30 @@ class PropagationChecks(unittest.TestCase):
                     else:
                         np.testing.assert_allclose(pair, 0, atol=2e-14)
 
+        # Query identity can be retained in existing residual lanes rather
+        # than supplied freely to the final head. Its reference is separate.
+        for centered in (False, True):
+            features = np.zeros((3, 10))
+            for p in range(3):
+                features[p, 2 * p:2 * p + 2] = payload[p], 1.
+                features[p, 7:] = p + 1, 1., 0.
+            for depth in range(1, 4):
+                features[:, :7] = kernel @ features[:, :7]
+                if centered:
+                    features -= features.mean(axis=1, keepdims=True)
+                features = 1.7 * features / np.sqrt((features ** 2).mean(axis=1, keepdims=True) + .01)
+                if centered:
+                    features += np.array([[.2], [-.4], [.7]])
+                for q in range(3):
+                    label = (features[q, 7] - features[q, 9]) / (features[q, 8] - features[q, 9])
+                    self.assertAlmostEqual(label, q + 1)
+                    for p in range(3):
+                        pair = features[q, 2 * p:2 * p + 2] - features[q, 6]
+                        if np.linalg.matrix_power(kernel, depth)[q, p] > 0:
+                            self.assertAlmostEqual(pair[0] / pair[1], payload[p], places=12)
+                        else:
+                            np.testing.assert_allclose(pair, 0, atol=2e-14)
+
     def test_controlled_information_identity(self):
         # Freeze the controller in the program on the original product domain.
         # The observable transcript records both the selected sites and values.
@@ -1055,6 +1097,163 @@ class PropagationChecks(unittest.TestCase):
                                    - np.dot(probability, (y - after) ** 2),
                                    np.dot(probability, (after - before) ** 2))
 
+    def test_actual_observation_decision_risk(self):
+        rng = np.random.default_rng(1210)
+        for classes, trial in itertools.product((2, 3), range(6)):
+            raw = list(itertools.product((-1., 1.), repeat=4))
+            mass = rng.uniform(.1, 2., len(raw))
+            mass /= mass.sum()
+            labels, weights, contexts, transcript, alternate = [], [], [], [], []
+            views = [[] for _ in range(4)]
+            for (c, u, v, w), weight in zip(raw, mass):
+                z = int(u != v)
+                t = (z, u if z else 0., v)
+                g, f = (c, t), v + z * u
+                scores = np.array([.8 * c + .2 * u - .3 * w, -.5 * c + .4 * v + .1 * w,
+                                   .2 * u - .6 * v + .5 * w])[:classes]
+                scores += rng.normal(0., .2, classes)
+                posterior = np.exp(scores - scores.max())
+                posterior /= posterior.sum()
+                for label, probability in enumerate(posterior):
+                    labels.append(label)
+                    weights.append(weight * probability)
+                    contexts.append(c)
+                    transcript.append(g)
+                    alternate.append((c, w))
+                    for values, key in zip(views, ((), (f,), (c, f), g)):
+                        values.append(key)
+            weights, labels = np.array(weights), np.array(labels)
+            embedding = np.array([[-2., 1.], [.3, -1.], [2.1, .7]])[:classes]
+            targets = embedding[labels]
+            pt = finite_posterior(transcript, labels, weights, classes)
+            mt = pt @ embedding
+            squared_floor = np.dot(weights, ((targets - mt) ** 2).sum(1))
+            entropy_floor = sum(w * entropy(p) for w, p in zip(weights, pt))
+            error_floor = 1 - np.dot(weights, pt.max(1))
+            posteriors, squared_risks, log_risks = [], [], []
+            for keys in views:
+                pf = finite_posterior(keys, labels, weights, classes)
+                posteriors.append(pf)
+                mf = pf @ embedding
+                q = .6 * np.roll(pf, 1, axis=1) + .4 / classes
+                prediction = q @ embedding + [.13, -.21]
+                squared_risk = np.dot(weights, ((targets - prediction) ** 2).sum(1))
+                compressed = np.dot(weights, ((mt - mf) ** 2).sum(1))
+                decoded = np.dot(weights, ((mf - prediction) ** 2).sum(1))
+                self.assertAlmostEqual(squared_risk, squared_floor + compressed + decoded)
+                squared_risks.append(np.dot(weights, ((targets - mf) ** 2).sum(1)))
+                log_risk = -np.dot(weights, np.log(q[np.arange(len(labels)), labels]))
+                information = sum(w * posterior_kl(p, f) for w, p, f in zip(weights, pt, pf))
+                head_regret = sum(w * posterior_kl(p, f) for w, p, f in zip(weights, pf, q))
+                self.assertAlmostEqual(log_risk, entropy_floor + information + head_regret)
+                log_risks.append(sum(w * entropy(p) for w, p in zip(weights, pf)))
+                chosen = q.argmax(1)
+                feature_error = 1 - np.dot(weights, pf.max(1))
+                error = np.dot(weights, chosen != labels)
+                classification_regret = np.dot(weights, pf.max(1) - pf[np.arange(len(labels)), chosen])
+                self.assertAlmostEqual(error, error_floor + (feature_error - error_floor) + classification_regret)
+                self.assertGreaterEqual(feature_error - error_floor, -1e-12)
+                if abs(feature_error - error_floor) < 1e-12:
+                    np.testing.assert_allclose(pt[np.arange(len(labels)), pf.argmax(1)], pt.max(1), atol=1e-12)
+                # Conditioning in the proof does not supply C to the real head.
+                pcf = finite_posterior(list(zip(contexts, keys)), labels, weights, classes)
+                mcf = pcf @ embedding
+                oracle_risk = np.dot(weights, ((targets - mcf) ** 2).sum(1))
+                hidden = np.dot(weights, ((mcf - mf) ** 2).sum(1))
+                self.assertAlmostEqual(squared_risks[-1] - oracle_risk, hidden)
+                context_value = sum(w * posterior_kl(p, f) for w, p, f in zip(weights, pcf, pf))
+                self.assertAlmostEqual(log_risks[-1] - sum(w * entropy(p) for w, p in zip(weights, pcf)),
+                                       context_value)
+            for j in range(3):
+                before, after = posteriors[j:j + 2]
+                self.assertAlmostEqual(squared_risks[j] - squared_risks[j + 1],
+                                       np.dot(weights, (((after - before) @ embedding) ** 2).sum(1)))
+                self.assertAlmostEqual(log_risks[j] - log_risks[j + 1],
+                                       sum(w * posterior_kl(p, q) for w, p, q in zip(weights, after, before)))
+            # Different trained encoders need not form a nested pair. A joint
+            # analysis view compares both directions without changing either head.
+            for keys in (views[1], views[2]):
+                p0 = finite_posterior(keys, labels, weights, classes)
+                p1 = finite_posterior(alternate, labels, weights, classes)
+                pw = finite_posterior(list(zip(keys, alternate)), labels, weights, classes)
+                m0, m1, mw = p0 @ embedding, p1 @ embedding, pw @ embedding
+                risk_difference = np.dot(weights, ((targets - m0) ** 2).sum(1) - ((targets - m1) ** 2).sum(1))
+                self.assertAlmostEqual(risk_difference,
+                                       np.dot(weights, ((mw - m0) ** 2).sum(1) - ((mw - m1) ** 2).sum(1)))
+                log_difference = sum(w * (entropy(a) - entropy(b)) for w, a, b in zip(weights, p0, p1))
+                information_difference = sum(w * (posterior_kl(p, a) - posterior_kl(p, b))
+                                             for w, p, a, b in zip(weights, pw, p0, p1))
+                self.assertAlmostEqual(log_difference, information_difference)
+        # Unobserved context can decide the target even when every transported
+        # payload is known: direct checks of Y=C and Y=C*U.
+        for product in (False, True):
+            c, u = np.array(list(itertools.product((-1, 1), repeat=2))).T
+            labels = ((c * u if product else c) > 0).astype(int)
+            weights = np.full(4, .25)
+            pf = finite_posterior([(int(x),) for x in u], labels, weights, 2)
+            pt = finite_posterior(list(zip(c, u)), labels, weights, 2)
+            np.testing.assert_allclose(pf, .5)
+            self.assertAlmostEqual(sum(w * posterior_kl(p, f) for w, p, f in zip(weights, pt, pf)), math.log(2))
+
+    def test_binary_information_accuracy_region(self):
+        def metrics(weights, posterior, keys):
+            weights, posterior = np.array(weights), np.array(posterior)
+            keep = weights > 0
+            weights, posterior = weights[keep], posterior[keep]
+            keys = [key for key, selected in zip(keys, keep) if selected]
+            coarse = np.zeros(len(weights))
+            for key in set(keys):
+                selected = np.array([x == key for x in keys])
+                coarse[selected] = np.dot(weights[selected], posterior[selected]) / weights[selected].sum()
+            r = np.dot(weights, np.minimum(coarse, 1 - coarse))
+            s = np.dot(weights, np.minimum(posterior, 1 - posterior))
+            information = sum(w * posterior_kl([p, 1 - p], [q, 1 - q])
+                              for w, p, q in zip(weights, posterior, coarse))
+            return r, s, information
+
+        def bounds(r, s):
+            low = 0. if r <= 1e-15 else 2 * r * (math.log(2) - entropy([s / (2 * r), 1 - s / (2 * r)]))
+            return low, entropy([r, 1 - r]) - 2 * s * math.log(2)
+
+        for r, fraction in itertools.product((0., .01, .05, .1, .2, .35, .5), (0., .25, .5, .75, 1.)):
+            s = r * fraction
+            e = s / (2 * r) if r else .5
+            lower = ([r, r, 1 - 2 * r], [e, 1 - e, 0.], [0, 0, 1])
+            upper = ([1 - r - s, 2 * s, r - s], [0., .5, 1.], [0, 0, 0])
+            low, high = bounds(r, s)
+            for law, exact in ((lower, low), (upper, high)):
+                measured = metrics(*law)
+                np.testing.assert_allclose(measured, [r, s, exact], atol=2e-15)
+                # A public complement flag enforces balanced label prior while
+                # retaining the same error/information values.
+                mass, posterior, keys = law
+                sym_mass = [w / 2 for _ in (0, 1) for w in mass]
+                sym_posterior = [p if not flip else 1 - p for flip in (0, 1) for p in posterior]
+                sym_keys = [(flip, key) for flip in (0, 1) for key in keys]
+                self.assertAlmostEqual(np.dot(sym_mass, sym_posterior), .5)
+                np.testing.assert_allclose(metrics(sym_mass, sym_posterior, sym_keys), measured, atol=2e-15)
+            mixture = .37
+            mixed_mass = [mixture * w for w in lower[0]] + [(1 - mixture) * w for w in upper[0]]
+            mixed_keys = [(0, key) for key in lower[2]] + [(1, key) for key in upper[2]]
+            np.testing.assert_allclose(metrics(mixed_mass, lower[1] + upper[1], mixed_keys),
+                                       [r, s, mixture * low + (1 - mixture) * high], atol=2e-15)
+        # Independent joint laws test the whole region beyond its witnesses.
+        rng = np.random.default_rng(1211)
+        for trial in range(300):
+            weights = rng.uniform(.01, 1., 8)
+            weights /= weights.sum()
+            posterior = rng.uniform(0, 1, 8)
+            if trial % 2 == 0:
+                posterior[:3] = 0., .5, 1.
+            keys = list(rng.integers(0, 3, 8))
+            r, s, information = metrics(weights, posterior, keys)
+            low, high = bounds(r, s)
+            self.assertLessEqual(s, r + 1e-14)
+            self.assertGreaterEqual(information, low - 1e-14)
+            self.assertLessEqual(information, high + 1e-14)
+        _, _, flat_gain = metrics([.6, .4], [0., .5], [0, 0])
+        self.assertAlmostEqual(flat_gain, math.log(1.25))
+
     def test_conditional_task_quantizer(self):
         # Enumerate all encoders of the observation, not of the unobserved label.
         # Compare with independent ordered partitions of its posterior means.
@@ -1091,6 +1290,69 @@ class PropagationChecks(unittest.TestCase):
                 direct += context_mass * best
                 posterior += context_mass * ordered
             self.assertAlmostEqual(direct, noise ** 2 + posterior)
+
+    def test_posterior_log_loss_quantizer(self):
+        distributions = ((.1, .2, .3, .4), (.35, .15, .4, .1))
+        binary = (np.array([[.98, .02], [.7, .3], [.35, .65], [.02, .98]]),
+                  np.array([[.9, .1], [.4, .6], [.1, .9], [.01, .99]]))
+        multiclass = (np.array([[.8, .1, .1], [.1, .8, .1], [.1, .1, .8], [.35, .25, .4]]),
+                      np.array([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [.1, .3, .6]]))
+        for posteriors in (binary, multiclass):
+            for probabilities, posterior in zip(distributions, posteriors):
+                probabilities = np.array(probabilities)
+                classes = posterior.shape[1]
+                irreducible = sum(w * entropy(p) for w, p in zip(probabilities, posterior))
+                # All possible posterior centroids, followed by an independent
+                # nearest-center search rather than a partition assignment.
+                candidates = []
+                for bits in range(1, 16):
+                    selected = np.array([bool(bits & (1 << i)) for i in range(4)])
+                    candidates.append(np.average(posterior[selected], axis=0, weights=probabilities[selected]))
+                distortion = np.array([[posterior_kl(p, q) for q in candidates] for p in posterior])
+                for codes in (1, 2, 3, 4):
+                    direct, best_assignment, best_centers = math.inf, None, None
+                    for assignment in itertools.product(range(codes), repeat=4):
+                        loss, centers = 0., np.full((codes, classes), 1 / classes)
+                        for code in range(codes):
+                            selected = np.array(assignment) == code
+                            if not selected.any():
+                                continue
+                            centers[code] = np.average(posterior[selected], axis=0, weights=probabilities[selected])
+                            # Expected loss of the noisy labels, not of a label
+                            # made available to the encoder.
+                            for i in np.flatnonzero(selected):
+                                positive = posterior[i] > 0
+                                loss -= probabilities[i] * np.dot(posterior[i, positive],
+                                                                 np.log(centers[code, positive]))
+                        if loss < direct:
+                            direct, best_assignment, best_centers = loss, assignment, centers.copy()
+                    quantized = math.inf
+                    for centers in itertools.combinations(range(len(candidates)), codes):
+                        nearest = distortion[:, centers].min(axis=1)
+                        quantized = min(quantized, np.dot(probabilities, nearest))
+                    self.assertAlmostEqual(direct, irreducible + quantized)
+                    if codes == 1:
+                        self.assertAlmostEqual(direct, entropy(np.average(posterior, axis=0, weights=probabilities)))
+                    if codes == 4:
+                        self.assertAlmostEqual(direct, irreducible)
+                    # The same strict helper scan exposes the selected code
+                    # although the original source is placed after the query.
+                    probes, rho = [], .37
+                    for code in range(codes):
+                        h = 0.
+                        for _ in range(code):
+                            h = rho * h + 1
+                        probes.append(h)
+                    actual, smoothed = 0., 0.
+                    for i, code in enumerate(best_assignment):
+                        decoded = int(np.argmin(abs(np.array(probes) - probes[code])))
+                        q = best_centers[decoded]
+                        positive = posterior[i] > 0
+                        actual -= probabilities[i] * np.dot(posterior[i, positive], np.log(q[positive]))
+                        q_smooth = (1 - 1e-6) * q + 1e-6 / classes
+                        smoothed -= probabilities[i] * np.dot(posterior[i, positive], np.log(q_smooth[positive]))
+                    self.assertAlmostEqual(actual, direct)
+                    self.assertLessEqual(smoothed, actual - math.log(1 - 1e-6) + 1e-14)
 
     def test_finite_control_and_partial_arrival_optimum(self):
         # Existing strict serialization + constant probes makes the selected
@@ -1913,6 +2175,105 @@ class PropagationChecks(unittest.TestCase):
             reaches = [{0}] if lip < 1 else [set()]
             cut = terminal_flow([.2], reaches, [.8]).sum()
             self.assertAlmostEqual(cut, expected)
+
+    def test_latent_context_recovery(self):
+        # General (possibly singular) source covariance: reconstruct from the
+        # independent latent normals, rather than reuse the Schur formula.
+        rng = np.random.default_rng(1212)
+        for rank, kind, width, noise_kind in itertools.product((1, 3, 5), range(3), (1, 3, 7), range(3)):
+            latent = (0, 1, rank)[kind]
+            nuisance = (0, 1, width)[noise_kind]
+            source = rng.normal(size=(rank, latent))
+            noise = rng.normal(size=(width, nuisance))
+            carrier = rng.normal(size=(width, rank))
+            prior = source @ source.T
+            sigma = noise @ noise.T
+            total = carrier @ prior @ carrier.T + sigma
+            formula = prior - prior @ carrier.T @ np.linalg.pinv(total) @ carrier @ prior
+            observation = np.concatenate((carrier @ source, noise), axis=1)
+            source_map = np.concatenate((source, np.zeros((rank, nuisance))), axis=1)
+            remaining = np.eye(latent + nuisance) - np.linalg.pinv(observation) @ observation
+            oracle = source_map @ remaining @ source_map.T
+            np.testing.assert_allclose(formula, oracle, atol=3e-9)
+            mean, bias = rng.normal(size=rank), rng.normal(size=width)
+            observed = observation @ rng.normal(size=latent + nuisance) + carrier @ mean + bias
+            decoded = mean + prior @ carrier.T @ np.linalg.pinv(total) @ (observed - bias - carrier @ mean)
+            independent = mean + source_map @ np.linalg.pinv(observation) @ (observed - bias - carrier @ mean)
+            np.testing.assert_allclose(decoded, independent, atol=3e-9)
+
+        # Two sign contexts have identical carrier marginals. Without context
+        # the posterior mean is zero, even for noiseless full-rank components.
+        nodes, mass = np.polynomial.hermite.hermgauss(8)
+        mass /= math.sqrt(math.pi)
+        for variance, gain, interference in itertools.product((.3, 1., 2.), (.2, 1., 3.), (0., .1, 2.)):
+            total = variance * gain ** 2 + interference
+            error = variance - variance ** 2 * gain ** 2 / total
+            component_risk, hidden, actual = 0., 0., 0.
+            for sign, i, j in itertools.product((-1, 1), range(8), range(8)):
+                u, noise = math.sqrt(2 * variance) * nodes[i], math.sqrt(2 * interference) * nodes[j]
+                z = sign * gain * u + noise
+                conditional_mean = variance * sign * gain / total * z
+                weight = .5 * mass[i] * mass[j]
+                component_risk += weight * (u - conditional_mean) ** 2
+                hidden += weight * conditional_mean ** 2
+                actual += weight * u ** 2
+            self.assertAlmostEqual(component_risk, error)
+            self.assertAlmostEqual(actual, variance)
+            self.assertAlmostEqual(component_risk + hidden, actual)
+        # Unequal, shifted Gaussian components: integrate the prior-times-
+        # likelihood density independently to check posterior mean/covariance.
+        nodes, mass = np.polynomial.hermite.hermgauss(64)
+        mass /= math.sqrt(math.pi)
+        prior_mass = np.array([.3, .7])
+        means, variance = np.array([-.3, .8]), np.array([.7, 1.1])
+        gains, biases, noise = np.array([.4, -1.1]), np.array([.2, -.6]), np.array([.8, 1.3])
+        total = variance * gains ** 2 + noise
+        component_cov = variance - variance ** 2 * gains ** 2 / total
+        for z in (-2., -.4, 0., .7, 2.5):
+            raw, weights = [], []
+            for c in range(2):
+                u = means[c] + math.sqrt(2 * variance[c]) * nodes
+                likelihood = np.exp(-(z - biases[c] - gains[c] * u) ** 2 / (2 * noise[c])) / math.sqrt(noise[c])
+                raw.extend(u)
+                weights.extend(prior_mass[c] * mass * likelihood)
+            raw, weights = np.array(raw), np.array(weights)
+            weights /= weights.sum()
+            actual_mean = np.dot(weights, raw)
+            actual_cov = np.dot(weights, (raw - actual_mean) ** 2)
+            context_mass = prior_mass * np.exp(-(z - biases - gains * means) ** 2 / (2 * total)) / np.sqrt(total)
+            context_mass /= context_mass.sum()
+            component_mean = means + variance * gains / total * (z - biases - gains * means)
+            predicted_mean = np.dot(context_mass, component_mean)
+            predicted_cov = np.dot(context_mass, component_cov + (component_mean - predicted_mean) ** 2)
+            self.assertAlmostEqual(actual_mean, predicted_mean, places=11)
+            self.assertAlmostEqual(actual_cov, predicted_cov, places=11)
+
+        # A single actual decoder must handle cross-context fibers. Compare
+        # pairwise modulus to direct compatible-observation target intervals.
+        for amplitude, gain, code in itertools.product((.7, 2.), (.4, 1.5), (.2, 2.)):
+            configurations = list(itertools.product((-1, 1), (-amplitude, 0., amplitude)))
+            target = np.array([u for c, u in configurations])
+            carrier = np.array([c * gain * u for c, u in configurations])
+            for supplied in (False, True):
+                features = (np.array([[code * c, z] for (c, u), z in zip(configurations, carrier)])
+                            if supplied else carrier[:, None])
+                candidates = list(features)
+                candidates += [(a + b) / 2 for a, b in itertools.combinations(features, 2)]
+                distance = np.linalg.norm(features[:, None] - features[None, :], axis=-1)
+                for resolution in (0., .7 * code, code, gain * amplitude / 2, gain * amplitude, 3.):
+                    pairs = distance <= 2 * resolution + 1e-12
+                    omega = np.max(abs(target[:, None] - target[None, :])[pairs])
+                    direct = 0.
+                    for observation in candidates:
+                        compatible = target[np.linalg.norm(features - observation, axis=1) <= resolution + 1e-12]
+                        if len(compatible):
+                            center = (compatible.min() + compatible.max()) / 2
+                            direct = max(direct, np.max((compatible - center) ** 2))
+                    self.assertAlmostEqual(direct, omega ** 2 / 4)
+                    if not supplied or resolution >= code:
+                        self.assertAlmostEqual(direct, amplitude ** 2)
+                    elif resolution == 0:
+                        self.assertEqual(direct, 0.)
 
     def test_source_recovery_and_gain_invariance(self):
         for sources in (1, 2, 5, 11):
