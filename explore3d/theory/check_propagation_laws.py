@@ -1275,6 +1275,74 @@ class PropagationChecks(unittest.TestCase):
                                    - np.dot(probability, (y - after) ** 2),
                                    np.dot(probability, (after - before) ** 2))
 
+    def test_joint_background_carrier_attainment(self):
+        # One carrier algorithm and one canonical read-out are used for every
+        # gate mask, latent background, payload and query. C is never an input
+        # to the final head. The latent bit deliberately affects the label.
+        inputs = np.array(list(itertools.product((-1., 0., 1.), repeat=4)))
+        observed = 0
+        for normalization in ('rms', 'layer'):
+            records, contexts, labels, weights, sources, arrived_sources = [], [], [], [], [], []
+            for context in itertools.product((0, 1), repeat=3):
+                transition = np.zeros((4, 4))
+                transition[1, 0], transition[2, 1], transition[3, 2] = .4 * context[0], .6 * context[1], .8
+                kernel = np.eye(4) + transition + transition @ transition + np.linalg.matrix_power(transition, 3)
+                features = np.zeros((len(inputs), 4, 12))
+                for p in range(4):
+                    features[:, p, 2 * p] = inputs[:, p]
+                    features[:, p, 2 * p + 1] = 1
+                    features[:, p, 9:12] = [p, 1, 0]
+                for stage in range(3):
+                    features[:, :, :9] = np.einsum('qp,apc->aqc', kernel, features[:, :, :9])
+                    centered = features if normalization == 'rms' else features - features.mean(axis=2, keepdims=True)
+                    features = centered / np.sqrt((centered ** 2).mean(axis=2, keepdims=True) + 1e-5)
+                    features = (1 + .04 * stage) * features + .13 * (stage - 1)
+                for row, x in enumerate(inputs):
+                    for query in range(4):
+                        raw = features[row, query]
+                        q_recovered = (raw[9] - raw[11]) / (raw[10] - raw[11])
+                        self.assertAlmostEqual(q_recovered, query)
+                        expected = kernel[query] > 0
+                        record = []
+                        for p in range(4):
+                            indicator = raw[2 * p + 1] - raw[8]
+                            self.assertEqual(indicator > 1e-12, expected[p])
+                            value = (raw[2 * p] - raw[8]) / indicator if expected[p] else 0.
+                            self.assertAlmostEqual(value, x[p] if expected[p] else 0.)
+                            record.append((int(expected[p]), int(round(value))))
+                        record = (int(round(q_recovered)), tuple(record))
+                        probability = .5 + .25 * (2 * context[2] - 1) + .1 * x[0]
+                        for label in (0, 1):
+                            records.append(record)
+                            contexts.append(context)
+                            labels.append(label)
+                            weights.append(probability if label else 1 - probability)
+                            sources.append(x[0])
+                            arrived_sources.append(expected[0])
+                        observed += 1
+            labels, weights = np.array(labels), np.array(weights)
+            weights /= weights.sum()
+            posterior = finite_posterior(records, labels, weights, 2)
+            conditional = finite_posterior(list(zip(contexts, records)), labels, weights, 2)
+            mean, mean_conditional = posterior[:, 1], conditional[:, 1]
+            risk = np.dot(weights, (labels - mean) ** 2)
+            floor = np.dot(weights, (labels - mean_conditional) ** 2)
+            gap = np.dot(weights, (mean - mean_conditional) ** 2)
+            self.assertAlmostEqual(risk, floor + gap)
+            self.assertAlmostEqual(gap, .25 ** 2)
+            log_risk = sum(w * entropy(p) for w, p in zip(weights, posterior))
+            log_floor = sum(w * entropy(p) for w, p in zip(weights, conditional))
+            information = sum(w * posterior_kl(p, q) for w, p, q in zip(weights, conditional, posterior))
+            self.assertAlmostEqual(log_risk, log_floor + information)
+            self.assertGreater(information, 0.)
+            # For independent source copying, the same record attains the
+            # conditional reach floor across all backgrounds simultaneously.
+            source = np.array(sources)
+            copied = np.array([record[1][0][1] for record in records])
+            source_risk = np.dot(weights, (source - copied) ** 2)
+            self.assertAlmostEqual(source_risk, (2 / 3) * np.dot(weights, ~np.array(arrived_sources)))
+        self.assertEqual(observed, 5184)
+
     def test_actual_observation_decision_risk(self):
         rng = np.random.default_rng(1210)
         for classes, trial in itertools.product((2, 3), range(6)):
