@@ -181,6 +181,81 @@ def oriented_staircase(length, delta, margin):
     return points, mask
 
 
+def coarse_index(k, stride, origin, delta):
+    row, col = origin[0] % stride, origin[1] % stride
+    return ((row + (k + 1 - delta) // 2) // stride
+            + (stride - 1 - col + (k + delta) // 2) // stride)
+
+
+def coarse_cell_end(index, stride, origin, delta):
+    row, col = origin[0] % stride, origin[1] % stride
+    times = sorted((2 * (stride - row) - 1 + delta, 2 * (col + 1) - delta))
+    return 2 * stride * (index // 2) + times[index % 2] - 1
+
+
+def hierarchy_frontier(k, stride, radius, pairs, kind, origin, delta):
+    index = coarse_index(k, stride, origin, delta)
+    if kind == "axis":
+        end = index + 2 * radius + 1
+    else:
+        row_time = 2 * (stride - origin[0] % stride) - 1 + delta
+        col_time = 2 * (origin[1] % stride + 1) - delta
+        coarse_delta = int(col_time < row_time)
+        capacity = radius + 1 if kind == "masked" else radius + 3 * pairs - 1
+        end = index + 2 * capacity - (index + coarse_delta) % 2
+    return coarse_cell_end(end, stride, origin, delta)
+
+
+def port_standardized_optimum(supplies, reaches, difficulties):
+    """Enumerate initial-port subsets, independently of a flow algorithm."""
+    best = math.inf
+    for bits in range(1 << len(supplies)):
+        ports = {i for i in range(len(supplies)) if bits & (1 << i)}
+        demand = sum(b for reached, b in zip(reaches, difficulties) if reached <= ports)
+        if demand > 0:
+            best = min(best, sum(supplies[i] for i in ports) / demand)
+    return best
+
+
+def terminal_flow(supplies, reaches, demands):
+    """Bipartite augmenting-path flow, used as an independent cut-formula oracle."""
+    ports, queries = len(supplies), len(demands)
+    count, sink = ports + queries + 2, ports + queries + 1
+    residual = np.zeros((count, count))
+    for i, supply in enumerate(supplies):
+        residual[0, 1 + i] = supply
+    large = sum(supplies) + sum(demands) + 1
+    for j, reached in enumerate(reaches):
+        for i in reached:
+            residual[1 + i, 1 + ports + j] = large
+        residual[1 + ports + j, sink] = demands[j]
+    tolerance = 64 * np.finfo(float).eps * large
+    while True:
+        previous = np.full(count, -1, dtype=int)
+        previous[0] = 0
+        ready = deque([0])
+        while ready and previous[sink] < 0:
+            u = ready.popleft()
+            for v in np.flatnonzero(residual[u] > tolerance):
+                if previous[v] < 0:
+                    previous[v] = u
+                    ready.append(v)
+        if previous[sink] < 0:
+            break
+        amount, node = math.inf, sink
+        while node:
+            parent = previous[node]
+            amount = min(amount, residual[parent, node])
+            node = parent
+        node = sink
+        while node:
+            parent = previous[node]
+            residual[parent, node] -= amount
+            residual[node, parent] += amount
+            node = parent
+    return residual[1 + ports:sink, 1:1 + ports].T.copy()
+
+
 class PropagationChecks(unittest.TestCase):
     def test_explicit_sweep_classification(self):
         def acyclic(steps, dimension, side):
@@ -227,6 +302,33 @@ class PropagationChecks(unittest.TestCase):
                 count += 1
         self.assertEqual(count, 800)
         self.assertEqual(depth(0, 0, "axis"), 0)
+
+    def test_anisotropic_cyclic_frontier(self):
+        length = 60
+        axis_links = np.abs(np.arange(length + 1)[:, None] - np.arange(length + 1)) <= 1
+        cases = 0
+        for dimension in (2, 3, 4):
+            for radii, initial in itertools.product(itertools.product(range(3), repeat=dimension),
+                                                     range(dimension)):
+                points = [np.zeros(dimension, dtype=int)]
+                for k in range(length):
+                    point = points[-1].copy()
+                    point[(k + initial) % dimension] += 1
+                    points.append(point)
+                points = np.asarray(points)
+                local_links = np.all(np.abs(points[:, None, :] - points[None, :, :]) <= radii, axis=2)
+                minimum = min(radii)
+                positions = sorted((axis - initial) % dimension + 1
+                                   for axis, radius in enumerate(radii) if radius == minimum)
+                reachable = np.arange(length + 1) == 0
+                for layers in range(1, 21):
+                    reachable = axis_links @ (local_links @ reachable)
+                    endpoint = (dimension * minimum * layers + dimension * ((layers - 1) // len(positions))
+                                + positions[(layers - 1) % len(positions)])
+                    np.testing.assert_array_equal(reachable, np.arange(length + 1) <= endpoint,
+                                                  err_msg=str((radii, initial, layers)))
+                cases += 1
+        self.assertEqual(cases, 423)
 
     def test_feature_stride_and_offsets(self):
         for length, stride in itertools.product(range(121), range(1, 13)):
@@ -280,6 +382,285 @@ class PropagationChecks(unittest.TestCase):
                 want = min(beta * h + 2 * max(0, deficit - h) for h in range(layers))
                 self.assertEqual(derivative[points[-1]], want,
                                  (delta, length, radius, pairs, beta, coupled, layers))
+
+    def test_interleaved_scale_frontier(self):
+        length = 160
+        sequences = ((1, 2, 4, 2, 1), (2, 4, 8, 4, 2), (1, 4, 8, 1), (4, 1, 2, 8, 2))
+        cases, stages_checked = 0, 0
+        for scales, delta, offset, mode in itertools.product(sequences, (0, 1), (0, 1, 3),
+                                                            ("axis", "uncoupled", "pair", "masked", "mixed")):
+            largest = max(scales)
+            origin = (offset, ((length // 2 + offset) // largest + 2) * largest - 1 - offset)
+            points = [origin]
+            for i in range(length):
+                row, col = points[-1]
+                points.append((row + 1, col) if (i + delta) % 2 == 0 else (row, col - 1))
+            shape = (largest * math.ceil((points[-1][0] + 1) / largest),
+                     largest * math.ceil((origin[1] + 1) / largest))
+            value = np.zeros(shape)
+            value[origin] = 1
+            previous_scale, k = 1, 0
+            for j, stride in enumerate(scales):
+                radius, pairs = 1 + j % 2, 1 + j % 2
+                kind = ("axis" if j % 2 else "pair") if mode == "mixed" else mode
+                if stride > previous_scale:
+                    factor = stride // previous_scale
+                    height, width = value.shape
+                    value = value.reshape(height // factor, factor, width // factor, factor).sum((1, 3))
+                elif stride < previous_scale:
+                    factor = previous_scale // stride
+                    value = value.repeat(factor, axis=0).repeat(factor, axis=1)
+                coordinates = np.asarray(points) // stride
+                mask = np.zeros(value.shape, dtype=bool)
+                mask[tuple(coordinates.T)] = True
+                value *= mask
+                out = local_mix(value, mask, radius)
+                if kind == "axis":
+                    out = out + phase(out, mask) + phase(out, mask, (-1, -1))
+                else:
+                    for _ in range(1 if kind == "masked" else pairs):
+                        forward = phase(out, mask, coupled=kind != "uncoupled")
+                        reverse = phase(forward * mask if kind == "masked" else forward,
+                                        mask, (-1, -1), coupled=kind != "uncoupled")
+                        out = out + forward + reverse
+                value = (value + out) * mask
+                value /= value.max()
+                k = min(length, hierarchy_frontier(k, stride, radius, pairs, kind, origin, delta))
+                reached = np.flatnonzero(value[tuple(coordinates.T)] > 0)
+                np.testing.assert_array_equal(reached, np.arange(k + 1),
+                                              err_msg=str((scales, delta, offset, mode, j)))
+                previous_scale = stride
+                stages_checked += 1
+            cases += 1
+        self.assertEqual((cases, stages_checked), (120, 570))
+
+    def test_aligned_hierarchy_rounded_budget(self):
+        for tail, shift in itertools.product(itertools.product((1, 2, 4, 8), repeat=4), range(3)):
+            scales = (1,) + tail
+            origin, k, physical, rounding, weighted, previous = (0, max(scales) - 1), 0, 1, 0, 0, 1
+            coarsening_bound = 0
+            for j, stride in enumerate(scales):
+                capacity = 3 + (j + shift) % 5
+                k = hierarchy_frontier(k, stride, capacity - 2, 1, "pair", origin, 0)
+                residue = stride * ((physical + stride - 1) // stride) - physical
+                self.assertLessEqual(residue, max(0, stride - previous))
+                physical = stride * (capacity + (physical + stride - 1) // stride)
+                rounding += residue
+                weighted += stride * capacity
+                coarsening_bound += max(0, stride - previous)
+                self.assertEqual(k, 2 * physical - 2)
+                self.assertEqual(k, 2 * (weighted + rounding))
+                self.assertLessEqual(rounding, coarsening_bound)
+                previous = stride
+        for largest in (2, 4, 8, 16, 32):
+            multiple = math.ceil(4 / largest)
+            for excess, expected in ((-1, 0), (0, largest - 1)):
+                physical, residues = 1, 0
+                for stride, capacity in ((1, multiple * largest + excess), (largest, 3), (1, 4)):
+                    residues += stride * ((physical + stride - 1) // stride) - physical
+                    physical = stride * (capacity + (physical + stride - 1) // stride)
+                self.assertEqual(residues, expected)
+
+    def test_terminal_allocation_and_finite_policy(self):
+        rng = np.random.default_rng(106)
+        for dimension, transitions, blocked in ((2, 5, ()), (2, 6, ((2, 0),)),
+                                               (3, 4, ()), (3, 5, ((1, 1, 0),))):
+            vertices = [node for node in itertools.product(range(transitions + 1), repeat=dimension)
+                        if sum(node) <= transitions and node not in blocked]
+            vertices.sort(key=sum)
+            root = (0,) * dimension
+
+            def neighbours(node):
+                return [tuple(x + int(axis == j) for j, x in enumerate(node)) for axis in range(dimension)]
+
+            def forward(policy, retention=1.):
+                mass = dict.fromkeys(vertices, 0.)
+                mass[root] = 1
+                for node in vertices:
+                    if sum(node) == transitions:
+                        continue
+                    for probability, child in zip(policy[node], neighbours(node)):
+                        if child in mass:
+                            mass[child] += mass[node] * retention * probability
+                return mass
+
+            uniform = {node: np.full(dimension, 1 / dimension) for node in vertices}
+            baseline = forward(uniform)
+            terminals = [node for node in vertices if sum(node) == transitions and baseline[node] > 0]
+            demand = rng.uniform(.01, 2, size=len(terminals))
+            demand /= demand.sum()
+            h = dict.fromkeys(vertices, 0.)
+            for node, desired in zip(terminals, demand):
+                h[node] = desired / baseline[node]
+            ideal = {}
+            for node in reversed(vertices):
+                if sum(node) < transitions:
+                    h[node] = sum(h.get(child, 0.) for child in neighbours(node)) / dimension
+                ideal[node] = (np.array([h.get(child, 0.) for child in neighbours(node)]) / (dimension * h[node])
+                               if h[node] > 0 and sum(node) < transitions else np.full(dimension, 1 / dimension))
+            self.assertAlmostEqual(h[root], 1)
+            mass = forward(ideal)
+            np.testing.assert_allclose([mass[node] for node in terminals], demand, atol=2e-15)
+            path_kl = 0.
+            for node in vertices:
+                if sum(node) == transitions:
+                    continue
+                positive = ideal[node] > 0
+                path_kl += mass[node] * np.sum(ideal[node][positive] * np.log(dimension * ideal[node][positive]))
+            terminal_kl = sum(desired * math.log(desired / baseline[node]) for node, desired in zip(terminals, demand))
+            self.assertAlmostEqual(path_kl, terminal_kl)
+            for delta in (.01, .2, .7):
+                eta = delta / (2 * transitions)
+                finite = {node: (1 - eta) * policy + eta / dimension for node, policy in ideal.items()}
+                actual = forward(finite, 1 - eta)
+                for node, desired in zip(terminals, demand):
+                    self.assertGreaterEqual(actual[node] + 1e-15, (1 - delta) * desired)
+                for policy in finite.values():
+                    self.assertLessEqual(np.ptp(np.log(policy)), math.log(dimension / eta) + 1e-14)
+
+    def test_simultaneous_recovery_allocation(self):
+        rng = np.random.default_rng(91)
+        for count, variance, gain in itertools.product((1, 2, 7, 21), (.2, 1, 3), (.1, .7, 5)):
+            interference = rng.uniform(.01, 4., size=count)
+            b = np.sqrt(interference / variance) / gain
+            total = b.sum()
+            allocation = b / total
+            error = 1 / (1 + (allocation / b) ** 2)
+            optimum = total ** 2 / (1 + total ** 2)
+            np.testing.assert_allclose(error, optimum, rtol=2e-15)
+            label_allocation = np.sqrt(interference) / np.sqrt(interference).sum()
+            label_optimum = .5 * math.erfc(gain / np.sqrt(interference).sum() / math.sqrt(2))
+            label_error = [.5 * math.erfc(gain * mass / sigma / math.sqrt(2))
+                           for mass, sigma in zip(label_allocation, np.sqrt(interference))]
+            np.testing.assert_allclose(label_error, label_optimum, rtol=3e-14)
+            for _ in range(50):
+                proposal = rng.dirichlet(np.ones(count))
+                measured = np.max(1 / (1 + (proposal / b) ** 2))
+                self.assertGreaterEqual(measured + 1e-14, optimum)
+                label_measured = max(.5 * math.erfc(gain * mass / sigma / math.sqrt(2))
+                                     for mass, sigma in zip(proposal, np.sqrt(interference)))
+                self.assertGreaterEqual(label_measured + 1e-14, label_optimum)
+                targets = rng.uniform(.005, .995, size=count)
+                minimum_mass = b * np.sqrt(1 / targets - 1)
+                needed = minimum_mass.sum()
+                if needed <= 1:
+                    feasible = minimum_mass + (1 - needed) / count
+                    recovered = 1 / (1 + (feasible / b) ** 2)
+                    self.assertTrue(np.all(recovered <= targets + 1e-14))
+                else:
+                    shortfall = minimum_mass / needed
+                    recovered = 1 / (1 + (shortfall / b) ** 2)
+                    self.assertTrue(np.all(recovered > targets))
+            for delta in (.01, .2, .7):
+                guaranteed = 1 / (1 + ((1 - delta) * allocation / b) ** 2)
+                np.testing.assert_allclose(guaranteed, total ** 2 / (total ** 2 + (1 - delta) ** 2))
+
+    def test_fresh_injection_port_optimum(self):
+        rng = np.random.default_rng(421)
+        for ports, queries, trial in itertools.product((1, 2, 3), (3, 6), range(12)):
+            supplies = rng.uniform(.2, 2, size=ports)
+            difficulties = rng.uniform(.1, 3, size=queries)
+            masks = rng.integers(1, 1 << ports, size=queries)
+            if trial % 4 == 0:
+                masks[0] = 0
+            reaches = [{i for i in range(ports) if bits & (1 << i)} for bits in masks]
+            optimum = port_standardized_optimum(supplies, reaches, difficulties)
+            naive = math.inf
+            for bits in range(1, 1 << queries):
+                selected = [j for j in range(queries) if bits & (1 << j)]
+                accessible = set().union(*(reaches[j] for j in selected))
+                naive = min(naive, sum(supplies[i] for i in accessible) / difficulties[selected].sum())
+            self.assertAlmostEqual(optimum, naive)
+            for factor in (.9, 1., 1.01):
+                level = factor * optimum if optimum else (.01 if factor > 1 else 0.)
+                needed = level * difficulties
+                flow = terminal_flow(supplies, reaches, needed)
+                self.assertTrue(np.all(flow.sum(axis=1) <= supplies + 1e-12))
+                if factor <= 1:
+                    np.testing.assert_allclose(flow.sum(axis=0), needed, atol=1e-12)
+                else:
+                    self.assertGreater(np.sum(needed) - flow.sum(), 1e-8)
+
+        # The first injection is fixed, then all later columns use the existing
+        # rank-one routing. Build the attaining policy with the five sweep algebra.
+        for dimension, steps, blocked in ((2, 4, ()), (2, 5, ((2, 0),)),
+                                          (3, 4, ()), (3, 5, ((1, 1, 0),))):
+            vertices = [x for x in itertools.product(range(steps + 1), repeat=dimension)
+                        if 1 <= sum(x) <= steps and x not in blocked]
+            vertices.sort(key=sum)
+            ports = [tuple(int(j == i) for j in range(dimension)) for i in range(dimension)]
+            terminals = [x for x in vertices if sum(x) == steps]
+            supplies = np.ones(dimension)
+            alpha = .7 / dimension  # a finite, strictly contracting baseline
+
+            def children(x):
+                return [tuple(v + int(j == i) for j, v in enumerate(x)) for i in range(dimension)]
+
+            def forward(policy, initial, retention=1.):
+                mass = {x: np.array(initial.get(x, 0.), dtype=float) for x in vertices}
+                for x in vertices:
+                    if sum(x) < steps:
+                        for probability, y in zip(policy[x], children(x)):
+                            if y in mass:
+                                mass[y] = mass[y] + mass[x] * probability * retention
+                return mass
+
+            baseline = {x: np.full(dimension, alpha) for x in vertices}
+            z = [forward(baseline, {port: 1.}) for port in ports]
+            z0 = {x: sum(field[x] for field in z) for x in vertices}
+            terminals = [x for x in terminals if z0[x] > 0]
+            reaches = [{i for i, field in enumerate(z) if field[x] > 0} for x in terminals]
+            difficulties = np.ones(len(terminals))
+            difficulties[0] = 20.  # a proper subset of initial ports becomes the bottleneck
+            optimum = port_standardized_optimum(supplies, reaches, difficulties)
+            self.assertLess(optimum, supplies.sum() / difficulties.sum())
+            groups = sorted(set(frozenset(reached) for reached in reaches), key=lambda t: (len(t), tuple(t)))
+            group_demands = np.array([sum(b for reached, b in zip(reaches, difficulties) if reached == group)
+                                      for group in groups])
+
+            def reverse(injections):
+                result = {x: np.array(injections.get(x, 0.), dtype=float) for x in vertices}
+                for x in reversed(vertices):
+                    if sum(x) < steps:
+                        result[x] = result[x] + alpha * sum(result.get(y, 0.) for y in children(x))
+                return result
+
+            for group, demand in zip(groups, group_demands):
+                field = reverse({x: b / z0[x] for x, reached, b in zip(terminals, reaches, difficulties)
+                                 if reached == group})
+                self.assertAlmostEqual(sum(field[port] for port in ports), demand)
+            group_flow = terminal_flow(supplies, groups, optimum * group_demands)
+            for constant in group_flow.flat:
+                broadcast = forward(baseline, dict.fromkeys(ports, constant))
+                for x in vertices:
+                    if z0[x] > 0:
+                        self.assertAlmostEqual(broadcast[x] / z0[x], constant)
+            h = []
+            for i in range(dimension):
+                injections = {}
+                for x, reached, b in zip(terminals, reaches, difficulties):
+                    if i in reached:
+                        group = groups.index(frozenset(reached))
+                        injections[x] = group_flow[i, group] * b / (group_demands[group] * z[i][x])
+                h.append(reverse(injections))
+            ideal = {}
+            for x in vertices:
+                denominator = sum(z[i][x] * h[i][x] for i in range(dimension))
+                if sum(x) < steps and denominator > 0:
+                    ideal[x] = np.array([alpha * sum(z[i][x] * h[i].get(y, 0.) for i in range(dimension)) / denominator
+                                         for y in children(x)])
+                    self.assertAlmostEqual(ideal[x].sum(), 1)
+                else:
+                    ideal[x] = np.full(dimension, 1 / dimension)
+            actual = forward(ideal, dict(zip(ports, supplies)))
+            standardized = np.array([actual[x] for x in terminals]) / difficulties
+            self.assertAlmostEqual(standardized.min(), optimum)
+            for delta in (.01, .2):
+                eta = delta / (2 * steps)
+                finite = {x: (1 - eta) * policy + eta / dimension for x, policy in ideal.items()}
+                actual = forward(finite, dict(zip(ports, supplies)), 1 - eta)
+                standardized = np.array([actual[x] for x in terminals]) / difficulties
+                self.assertGreaterEqual(standardized.min() + 1e-14, (1 - delta) * optimum)
 
     def test_heterogeneous_and_boundary_frontiers(self):
         configurations = (
