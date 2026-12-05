@@ -22,8 +22,9 @@ Current progress and the plan for the next steps, for collaborators (in Chinese)
   - analysis: `depend_citymap.py`, `depend_pulmav.py`, `depend_catchment.py` (input-gradient dependence of trained
     networks), `vessel_pieces.py` (pieces of real vessel paths per path family), `bench_fix.py` (cost of the remedies);
   - theory checks on the CPU: `theory/` (complete selective value/tangent propagation, exact depth/permeability
-    frontiers, anisotropic kernels and interleaved feature scales, all-path/terminal routing, fixed fresh-injection
-    ports, finite softmax, normalized source recovery, task information, and historical city-map support audits);
+    frontiers and exact finite-image seeds, anisotropic kernels and interleaved feature scales, all-path/dense-query
+    routing, fixed fresh-injection ports, finite softmax, normalized source recovery, task information, and historical
+    city-map support audits);
   - published mixers wrapped from their official code: `zoo2d_ext.py`, `zoo2d.py`;
   - data preparation: `explore3d/data/`; result tables: `explore3d/summ_*.py`.
 - `third_party/`: `baselines.txt` pins the official repositories; `fetch_baselines.sh` clones them;

@@ -32,23 +32,29 @@ raw 接缝与 prefix/skip 支路。墙外内部转移付 $\epsilon$，block 墙�
 固定深度 $L$ 的精确最小阶为
 
 $$
-\kappa_{L,t}(\beta)=\min_{0\le h<L}
-\{\beta h+2[n_A+\delta-(R+3t-1)L-h]_+\}.
+\kappa_{L,t}(\beta)=\max\!\left\{\sigma_L,\min_{0\le h<L}
+\{\beta h+2[n_A+\delta-(R+3t-1)L-h]_+\}\right\}.
 $$
 
 $\beta=\infty$ 是硬输出 mask，取 $\infty\cdot0=0$。公式同时决定层内接缝、跨 block 墙外值、两种起步方向与多阶段的影响。
 $\beta\ge2$ 与硬 mask 有相同最小阶；$\beta=1,0$ 的额外通路由该式精确给出。
-$\beta>0$ 时硬支撑深度为 $\lceil(\ell+\delta)/(2R+6t-2)\rceil$；
-$\beta=0$ 时为 $\lceil(\ell+\delta+2)/(2R+6t)\rceil$。
+$\beta>0$ 时 bulk 硬支撑深度为 $\lceil(\ell+\delta)/(2R+6t-2)\rceil$；
+$\beta=0$ 时为 $\lceil(\ell+\delta+2)/(2R+6t)\rceil$。完整深度为它与 $L_{\rm seed}$ 的最大值。
 下界由 clipped transverse potential 逐边相加证明，上界由指定墙外 ports 与射线长度的构造取等。
-$R\ge1$ 时构造全在端点矩形内，包含角点源，无须图像外 margin；$R=0$ 的严格阶段使用真实邻点种子。
+现已去掉原先统一要求的图像 margin：每条 $\ell\ge2$ 阶梯，包括 $R=0$，都在端点矩形内取等，$\sigma_L=0$。
+唯一零 A 位移的单条 B 边也有精确种子式，而不只交给图搜索。
+若任一局部半径正，或源有右邻点，或 coupled 源有下邻点，则 $\sigma_L=0$。
+其余 uncoupled 情形要求下邻点；上邻点存在时两对阶段内部费用 $\gamma=0$；
+顶边有两步向下或两步向左的空间时 $\gamma=1$；否则为 $\infty$。
+此时 $\sigma_L=\gamma+\Omega_L$：任一 block 有至少两对阶段则 $\Omega_L=0$，否则取最便宜的中间读出 $\min_{j<L}\beta_j$。
+空的最小值为 $\infty$，$L_{\rm seed}=\min\{L:\sigma_L=0\}$。
 
 不同 block 的半径、phase 数和墙外价格也合并成精确式。令
 
 $$
 D_+=\left[n_A+\delta-\sum_{j=1}^L(R_j+3t_j-1)\right]_+,
 \qquad
-\kappa_L=2D_+-\sum_{i=1}^{\min(D_+,L-1)}(2-\beta_{(i)})_+,
+\kappa_L=\max\left\{\sigma_L,2D_+-\sum_{i=1}^{\min(D_+,L-1)}(2-\beta_{(i)})_+\right\},
 $$
 
 其中 $\beta_{(i)}$ 是 L−1 个中间 block 读出价格排序。其本质是选取最便宜、确能减少转移费用的 ports；
@@ -125,26 +131,41 @@ $\sum_j a_j\log(a_j/p_j)$；harmonic 重加权给出取等的逐点 policy。
 任何可行终端分配都可由现有 $\rho r\mathbf1^\top$ 沿空间 orthant DAG 的流实现，允许路径合并和分叉。
 对单 resident source，所需系数也有 SSM 构造：一次前向普通耦合 sweep 算基线流量，一次反向 sweep 算 harmonic potential，
 局部邻域读取与逐点相除形成 r，再用一次 routed sweep 传值；不需要外部连通性求解器。
-原始 fresh injection 的首步固定分流也已纳入。端口 i 携带同一源值的系数 $G_i$，
-查询 j 能从端口集 $N_j$ 到达，令 $\mathcal Q(A)=\{j:N_j\subseteq A\}$。
-要求查询系数至少为 $c_j$ 的精确可行条件是
-$\sum_{j\in\mathcal Q(A)}c_j\le\sum_{i\in A}G_i$ 对每个端口子集 A 成立。
-因此按难度 $b_j$ 同步标准化后的最优值恰为
+同步查询现已从互斥末端推广到**沿途读取、状态继续传播**的全部查询。
+按 orthant DAG 的可达关系排序，反链 $\mathcal B$ 中任意两查询不能顺路到达；
+同一条路径在反链中至多读取一次。
+端口 i 的真实首步供给为 $G_i$，查询 j 可从端口集 $N_j$ 到达。
+现有非扩张 routed 列能使每个读取系数至少为 $c_j$，当且仅当每个反链满足
+$\sum_{j\in\mathcal B}c_j\le\sum_{i\in\cup_{j\in\mathcal B}N_j}G_i$。
+必要性逐路径计数；充分性将空间节点拆成带读取下界的边，由循环流 cut 条件推出；
+聚合边流逐点除以到达流，正好还原现有 $\rho r\mathbf1^\top$。
+链覆盖/反链的经典基础见 [加权 Dilworth 定理，MIT 讲义定理 6](https://ocw.mit.edu/courses/18-997-topics-in-combinatorial-optimization-spring-2004/72c5d7935dea64f0e2773ad376f83d5d_co_lec6.pdf)；
+这里的 cut 推导同时保留实际初始端口和不消耗状态的 SSM 读取。
+
+令 $W_b(A)$ 为所有 $N_j\subseteq A$ 的查询中，反链难度之和的最大值，
+同步标准化读取系数的精确最优值为
 
 $$
-\Lambda(b)=\min_{A:\sum_{j\in\mathcal Q(A)}b_j>0}
-\frac{\sum_{i\in A}G_i}{\sum_{j\in\mathcal Q(A)}b_j}.
+\Lambda_{\rm visit}(b)=\min_{A:W_b(A)>0}\frac{\sum_{i\in A}G_i}{W_b(A)}.
 $$
 
-原始一处注入最多 d 个端口，故只需 $2^d$ 个条件，不随查询数量指数增长。
-同一源值的聚合流可由现有 routed 列实现；实际首步无需改成可自由优化的方向。
-按端口可达类型分组，五次现有 coupled/routed sweeps 与逐点计算可构造最优 policy，
+单 resident source 化为 $G/\max_{\mathcal B}\sum_{j\in\mathcal B}b_j$：
+同一链上的任意多个读取只付最大 $b_j$，必须分叉的不可比查询才相加。
+根树更有显式取等 policy：反向计算 $W(x)=\max\{b(x),\sum_{\rm child}W\}$，
+现有 routed 列取 $w(x\to y)=W(y)/W(x)$，前向到达系数为 $GW(x)/W(p)$。
+反向 max-sum 是计算最优门值的线性工作量算法；传值仍是原有 routed SSM。
+
+所有查询为末端时，任意子集都是反链，令 $\mathcal Q(A)=\{j:N_j\subseteq A\}$，
+便回到旧式 $W_b(A)=\sum_{j\in\mathcal Q(A)}b_j$ 和 $\Lambda$。
+一处 fresh injection 最多 d 个端口，故供给条件只有 $2^d$ 组。
+对这些末端按可达类型分组，五次现有 coupled/routed sweeps 与逐点计算可构造最优 policy，
 只用 $O(d2^d)$ lanes，和网格分辨率、终端数量无关。
 这是取等证明中的表达能力构造，没有加入新的训练模型或队列。
-有限参数令 $r_\eta=(1-\eta)r^*+\eta\mathbf1/d,\rho=1-\eta$。
-路径最多 m 次转移时，所有查询同时至少保留 $(1-2m\eta)a_j$；
-取 $\eta=\delta/(2m)$，softmax logit range 不超过 $\log(2dm/\delta)$。
-所以对数参数预算不仅保证某一条路径，也同时保证整套查询需求。
+有限参数现统一平滑 d 个空间去向和一个失败去向，空间权重
+$w_{\eta,a}=(1-\eta)w_a^*+\eta/(d+1)$，再分解 $\rho_\eta=\sum_aw_{\eta,a},r_\eta=w_\eta/\rho_\eta$。
+路径最多 m 次转移时，所有读取同时至少保留 $(1-m\eta)c_j^*$；
+取 $\eta=\delta/m$，softmax logit range 和 retention logit 的绝对值都不超过 $\log((d+1)m/\delta)$。
+这也覆盖理想 retention 小于 1 及非消耗式中途读取。
 
 profile 的最低阶由 min-plus 运算，正首项为 $a_\kappa\epsilon^\kappa$，
 $P(\epsilon)/P(1)=\mathbb E[\epsilon^K]\le\epsilon^\kappa$；带符号向量及完整 Jacobian 使用范数包络。
@@ -184,8 +205,10 @@ $\min_a\max_j P(\widehat U_j\ne U)=\Phi(-G/\sum_j\sqrt{\nu_j})$，
 最优 $a_j\propto\sqrt{\nu_j}$。
 这里沿用已有独立高斯未解析干扰模型；全非线性特征仍进入前述逆模量与任务信息前沿。
 分支结构的 routed 最优值因而由查询需求与真实干扰决定，不增加逐转弯的指数代价。
-固定初始端口时，同步最优相对 MSE 为 $[1+\Lambda(\sqrt{\nu/v})^2]^{-1}$，
-分类误差为 $\Phi[-\Lambda(\sqrt\nu)]$；前面的 B 公式是单 resident source 的闭式特例。
+固定初始端口、任意沿途查询时，同步最优相对 MSE 为 $[1+\Lambda_{\rm visit}(\sqrt{\nu/v})^2]^{-1}$，
+分类误差为 $\Phi[-\Lambda_{\rm visit}(\sqrt\nu)]$；
+指定误差的精确条件用同一反链式检验 $c_j=\sqrt{\nu_j/v}\sqrt{\delta_j^{-1}-1}$。
+前面的 B 公式是末端反链的闭式特例；同一链的密集预测不再虚增源预算。
 
 输入生成的 scan order/tree 也在完整关系中：控制配置 Z 的信息不能被忽略。
 源只经 M 状态控制器传输时，均匀源的最优 MSE 恰为 $a^2/(3M^2)$，等间隔量化取等；
@@ -277,7 +300,7 @@ protocol 2 与旧协议隔离，旧权重评估显式用 legacy=True；新 b0 �
 
     python -B explore3d/theory/check_propagation_laws.py
 
-20 组检查全部通过，最近一次全量耗时 28.48 秒：
+22 组检查全部通过，最近一次全量耗时 30.36 秒：
 800 个正标量精确深度；有限 stencil 依赖；8963 个尺度/offset/初始相位案例；
 7680 个完整选择性 value/tangent 前沿；1536 个异构 block 与 1152 个无 margin 边界案例；
 48 个真实非线性递归的复数导数阶；多路径增益/概率/变分式与 KL 分解；正矩阵 resolvent；
@@ -289,10 +312,13 @@ common RMS/affine normalization 的输入恢复、相关输入的任务信息增
 同步回归/分类最优分配与误差目标可行性。
 新端口检查还独立比较端口子集式、所有查询子集式与增广流；
 并在二维/三维、有墙与无墙图上逐步核验五次 sweep 的 group 汇总、常数广播、合流 policy 与有限参数保证。
+新增 120 套 DAG 的反链/端口宽度式，与独立下界循环流在最优值下方、取等和上方比较；
+64 棵树的显式最优门值、沿途读取与有限参数保证；
+3600 个有限图像单边种子和 1296 个 R=0、无 margin 的完整选择性阶梯前沿。
 有限检查用于找反例与回归，完整数学证明另写入本地稿。
 
-本地稿已同步主文与证明，历史表图未改数值。正文和 Impact Statement 保持 8 页，全文 44 页；
-最终编译通过，零 overfull、零未定义引用。44 页已重新渲染，新增公式/证明与主文页面另作放大检查。
+本地稿已同步主文与证明，历史表图未改数值。正文和 Impact Statement 保持 8 页，全文 46 页；
+最终编译通过，零 overfull、零未定义引用。46 页重新渲染，新增公式/证明与主文页面另作放大检查。
 ICML 空脚注 anchor 的既有提示保留，不影响公式、引用或排版。
 旧工作笔记和备份不再作为当前定理入口。
 窗口精确公式、截面容量章节、scatter/gather 分叉、视频及新读写架构均未重新扩入主线。
@@ -305,9 +331,9 @@ ICML 空脚注 anchor 的既有提示保留，不影响公式、引用或排版�
 ## 5. 后续顺序
 
 1. 继续按完整定义—下界—达到构造—完整选择性实现逐条重推；统一律已替换正文旧的分散常数式。
-2. 本轮已补出交错尺度、各向异性局部混合、整套终端分配、固定初始注入与同步误差的显式最优式，
-   以及有界 lanes、固定 sweep 数的取等构造。接下来逐条核对主文—证明—实际算子的条件、信息通道与取等构造，
-   统一重复表述，再审有限表示下的任务区分度，不自动扩充训练任务。
+2. 本轮已把终端分配强化为全部非消耗式查询的加权反链最优律，并补全零半径、无图像 margin 的精确种子。
+   继续逐条核对主文—证明—实际算子与取等构造；下一步将输入生成的顺序、树和门控的信息，
+   与连续载体接入同一个可达到的任务误差式，统一重复表述，不自动扩充训练任务。
 3. 主线和正式训练禁令保持。连通性重训、大模型检查与其他扩展不自动入队。
    现有真实结果优先复用，数学推导与历史协议标签分别核验。
 

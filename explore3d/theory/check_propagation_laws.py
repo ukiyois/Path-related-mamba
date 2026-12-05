@@ -256,6 +256,96 @@ def terminal_flow(supplies, reaches, demands):
     return residual[1 + ports:sink, 1:1 + ports].T.copy()
 
 
+def visit_flow(supplies, entries, adjacency, demands):
+    """Independent lower-bound circulation for non-consuming spatial read-outs.
+
+    The returned node/edge flows realize a routed policy if the auxiliary maximum
+    flow saturates every balance edge. No antichain formula is used here.
+    """
+    ports, nodes = len(supplies), len(demands)
+    root, sink = ports + 2 * nodes, ports + 2 * nodes + 1
+    source, target = sink + 1, sink + 2
+    residual = np.zeros((target + 1, target + 1))
+    original = np.zeros_like(residual)
+    balance = np.zeros(target + 1)
+    large = float(sum(supplies) + sum(demands) + 1)
+    edges = []
+
+    def edge(u, v, lower=0., upper=large):
+        residual[u, v] += upper - lower
+        original[u, v] += upper - lower
+        balance[u] -= lower
+        balance[v] += lower
+        edges.append((u, v, lower))
+
+    before = lambda j: ports + 2 * j
+    after = lambda j: ports + 2 * j + 1
+    for i, (supply, entry) in enumerate(zip(supplies, entries)):
+        edge(root, i, upper=supply)
+        edge(i, before(entry))
+    for j, demand in enumerate(demands):
+        edge(before(j), after(j), lower=demand)
+        edge(after(j), sink)
+        for k in np.flatnonzero(adjacency[j]):
+            edge(after(j), before(k))
+    edge(sink, root)
+    needed = 0.
+    for j, amount in enumerate(balance[:sink + 1]):
+        if amount > 0:
+            residual[source, j] = amount
+            needed += amount
+        elif amount < 0:
+            residual[j, target] = -amount
+    tolerance = 128 * np.finfo(float).eps * large
+    sent = 0.
+    while True:
+        previous = np.full(target + 1, -1, dtype=int)
+        previous[source] = source
+        ready = deque([source])
+        while ready and previous[target] < 0:
+            u = ready.popleft()
+            for v in np.flatnonzero(residual[u] > tolerance):
+                if previous[v] < 0:
+                    previous[v] = u
+                    ready.append(v)
+        if previous[target] < 0:
+            break
+        amount, node = math.inf, target
+        while node != source:
+            parent = previous[node]
+            amount = min(amount, residual[parent, node])
+            node = parent
+        node = target
+        while node != source:
+            parent = previous[node]
+            residual[parent, node] -= amount
+            residual[node, parent] += amount
+            node = parent
+        sent += amount
+    flow = np.zeros_like(residual)
+    for u, v, lower in edges:
+        flow[u, v] = original[u, v] - residual[u, v] + lower
+    visits = np.array([flow[before(j), after(j)] for j in range(nodes)])
+    spatial = np.array([[flow[after(j), before(k)] if adjacency[j, k] else 0.
+                         for k in range(nodes)] for j in range(nodes)])
+    used = flow[root, :ports].copy()
+    return needed - sent <= tolerance, visits, spatial, used
+
+
+def finite_seed_order(shape, source, pairs, prices, coupled):
+    """Exact one-edge reverse seed, with all local radii zero."""
+    height, width = shape
+    row, col = source
+    down = row + 1 < height
+    if col + 1 < width or (coupled and down):
+        return 0
+    if not down:
+        return ORDER_INF
+    intrinsic = 0 if row > 0 else 1 if row + 2 < height or col >= 2 else ORDER_INF
+    junction = 0 if any(t >= 2 for t in pairs) else min(prices[:-1], default=ORDER_INF)
+    return min(ORDER_INF, intrinsic + junction)
+
+
 class PropagationChecks(unittest.TestCase):
     def test_explicit_sweep_classification(self):
         def acyclic(steps, dimension, side):
@@ -662,6 +752,89 @@ class PropagationChecks(unittest.TestCase):
                 standardized = np.array([actual[x] for x in terminals]) / difficulties
                 self.assertGreaterEqual(standardized.min() + 1e-14, (1 - delta) * optimum)
 
+    def test_dense_query_antichain_optimum(self):
+        rng = np.random.default_rng(613)
+        for nodes, ports, trial in itertools.product(range(3, 8), (1, 2, 3), range(8)):
+            adjacency = np.triu(rng.random((nodes, nodes)) < .35, 1)
+            reach = np.eye(nodes, dtype=bool)
+            for j in reversed(range(nodes)):
+                for k in np.flatnonzero(adjacency[j]):
+                    reach[j] |= reach[k]
+            entries = list(range(ports))
+            accessible = [{i for i, entry in enumerate(entries) if reach[entry, j]} for j in range(nodes)]
+            supplies = rng.uniform(.1, 2, ports)
+            difficulties = rng.uniform(.1, 3, nodes)
+            antichains = []
+            for bits in range(1, 1 << nodes):
+                selected = [j for j in range(nodes) if bits & (1 << j)]
+                if any(reach[j, k] or reach[k, j] for j, k in itertools.combinations(selected, 2)):
+                    continue
+                covered = set().union(*(accessible[j] for j in selected))
+                antichains.append((selected, covered, difficulties[selected].sum()))
+            optimum = min(sum(supplies[i] for i in covered) / weight
+                          for _, covered, weight in antichains)
+            subset_optimum = math.inf
+            for bits in range(1 << ports):
+                subset = {i for i in range(ports) if bits & (1 << i)}
+                width = max((weight for _, covered, weight in antichains if covered <= subset), default=0.)
+                if width > 0:
+                    subset_optimum = min(subset_optimum, sum(supplies[i] for i in subset) / width)
+            self.assertAlmostEqual(optimum, subset_optimum)
+            for factor in (.95, 1., 1.01):
+                level = factor * optimum if optimum else (.001 if factor > 1 else 0.)
+                needed = level * difficulties
+                feasible, visits, spatial, used = visit_flow(supplies, entries, adjacency, needed)
+                self.assertEqual(feasible, factor <= 1, (nodes, ports, trial, factor))
+                if not feasible:
+                    continue
+                np.testing.assert_allclose(visits, np.bincount(entries, weights=used, minlength=nodes)
+                                           + spatial.sum(axis=0), atol=1e-12)
+                self.assertTrue(np.all(visits >= needed - 1e-12))
+                self.assertTrue(np.all(spatial.sum(axis=1) <= visits + 1e-12))
+                policy = np.divide(spatial, visits[:, None], out=np.zeros_like(spatial),
+                                   where=visits[:, None] > 0)
+                actual = np.bincount(entries, weights=supplies, minlength=nodes).astype(float)
+                for j in range(nodes):
+                    actual += actual[j] * policy[j]
+                self.assertTrue(np.all(actual >= needed - 1e-12))
+                if factor == 1:
+                    self.assertAlmostEqual(np.min(actual / difficulties), optimum)
+            # When every query is terminal, the former bipartite formula is recovered.
+            terminal_reaches = [accessible[j] for j in range(nodes) if not adjacency[j].any()]
+            terminal_weights = [difficulties[j] for j in range(nodes) if not adjacency[j].any()]
+            self.assertGreaterEqual(port_standardized_optimum(supplies, terminal_reaches, terminal_weights)
+                                    + 1e-12, optimum)
+
+        # On a tree the weighted width and attaining policy need one reverse
+        # coefficient sweep and one forward value sweep, including internal queries.
+        for nodes, trial in itertools.product(range(3, 11), range(8)):
+            adjacency = np.zeros((nodes, nodes), dtype=bool)
+            for j in range(1, nodes):
+                adjacency[rng.integers(j), j] = True
+            difficulties = rng.uniform(.1, 4, nodes)
+            width = difficulties.copy()
+            for j in reversed(range(nodes)):
+                width[j] = max(difficulties[j], width[adjacency[j]].sum())
+            policy = adjacency * width[None, :] / width[:, None]
+            actual = np.zeros(nodes)
+            actual[0] = 1.7
+            for j in range(nodes):
+                actual += actual[j] * policy[j]
+            np.testing.assert_allclose(actual, 1.7 * width / width[0])
+            self.assertAlmostEqual(np.min(actual / difficulties), 1.7 / width[0])
+            dimension = max(2, int(adjacency.sum(axis=1).max()))
+            for delta in (.01, .2):
+                eta = delta / nodes
+                finite = (1 - eta) * policy + eta * adjacency / (dimension + 1)
+                carried = np.zeros(nodes)
+                carried[0] = 1.7
+                for j in range(nodes):
+                    carried += carried[j] * finite[j]
+                self.assertTrue(np.all(carried >= (1 - delta) * actual - 1e-12))
+                retention = (1 - eta) * policy.sum(axis=1) + eta * dimension / (dimension + 1)
+                self.assertTrue(np.all(np.abs(np.log(retention / (1 - retention)))
+                                       <= math.log((dimension + 1) / eta) + 1e-12))
+
     def test_heterogeneous_and_boundary_frontiers(self):
         configurations = (
             ((0, 1, 2), (1, 2, 1), (0, 3, 1)),
@@ -782,6 +955,44 @@ class PropagationChecks(unittest.TestCase):
         forward = phase(value, mask)
         self.assertEqual(phase(forward, mask, (-1, -1))[1, 0], 1)
         self.assertEqual(phase(forward * mask, mask, (-1, -1))[1, 0], 0)
+
+    def test_finite_image_seed_without_margin(self):
+        configurations = (
+            ((0, 0, 0), (1, 1, 1), (ORDER_INF, ORDER_INF, ORDER_INF)),
+            ((0, 0, 0), (1, 1, 1), (3, 0, ORDER_INF)),
+            ((0, 0, 0), (2, 1, 1), (ORDER_INF, ORDER_INF, ORDER_INF)),
+            ((0, 0, 0), (1, 2, 1), (ORDER_INF, ORDER_INF, ORDER_INF)),
+            ((0, 0, 0), (1, 1, 2), (1, 3, ORDER_INF)),
+            ((0, 1, 0), (1, 1, 1), (ORDER_INF, ORDER_INF, ORDER_INF)),
+        )
+        for height, width in itertools.product(range(1, 5), range(2, 6)):
+            for row, col in itertools.product(range(height), range(1, width)):
+                source, query = (row, col), (row, col - 1)
+                mask = np.zeros((height, width), dtype=bool)
+                mask[source] = mask[query] = True
+                for (radii, pairs, prices), coupled in itertools.product(configurations, (False, True)):
+                    value = np.zeros(mask.shape, dtype=np.int64)
+                    derivative = np.full_like(value, ORDER_INF)
+                    derivative[source] = 0
+                    for j, (radius, count, beta) in enumerate(zip(radii, pairs, prices)):
+                        value, derivative = order_block(value, derivative, mask, radius, count, beta, coupled)
+                        expected = (0 if any(radii[:j + 1]) else
+                                    finite_seed_order(mask.shape, source, pairs[:j + 1], prices[:j + 1], coupled))
+                        self.assertEqual(derivative[query], expected,
+                                         (mask.shape, source, radii, pairs, prices, coupled, j))
+        # Every staircase with at least two edges attains the bulk law inside
+        # its endpoint rectangle, including radius zero and both phase parities.
+        for length, delta, pairs, beta, coupled in itertools.product(
+                range(2, 20), (0, 1), (1, 2), (0, 1, ORDER_INF), (False, True)):
+            points, mask = oriented_staircase(length, delta, 0)
+            value = np.zeros(mask.shape, dtype=np.int64)
+            derivative = np.full_like(value, ORDER_INF)
+            derivative[points[0]] = 0
+            for layers in range(1, 4):
+                value, derivative = order_block(value, derivative, mask, 0, pairs, beta, coupled)
+                deficit = (length + 1 - delta) // 2 + delta - (3 * pairs - 1) * layers
+                expected = min(beta * h + 2 * max(0, deficit - h) for h in range(layers))
+                self.assertEqual(derivative[points[-1]], expected)
 
     def test_polynomial_profile_and_minplus(self):
         first = [[[1., 0., 2.], [0., 3.]],
