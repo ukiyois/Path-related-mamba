@@ -907,6 +907,8 @@ class PropagationChecks(unittest.TestCase):
             ((2, 0, 1), (2, 1, 2), (5, 1, 0)),
             ((0, 0, 0), (1, 1, 1), (1, 0, 2)),
             ((1, 1, 2), (1, 2, 1), (0, 1, 5)),
+            ((0, 1, 0), (1, 1, 2), (.25, math.sqrt(2), .75)),
+            ((1, 0, 1), (1, 2, 1), (math.pi, .5, math.sqrt(3))),
         )
         for delta, length, config, coupled in itertools.product((0, 1), range(1, 33),
                                                                configurations, (False, True)):
@@ -921,8 +923,8 @@ class PropagationChecks(unittest.TestCase):
                 value, derivative = order_block(value, derivative, mask, radius, count, beta, coupled)
                 deficit = max(0, (length + 1 - delta) // 2 + delta - capacity)
                 saving = sum(max(0, 2 - price) for price in sorted(prices[:j])[:deficit])
-                self.assertEqual(derivative[points[-1]], 2 * deficit - saving,
-                                 (delta, length, config, coupled, j))
+                self.assertAlmostEqual(derivative[points[-1]], 2 * deficit - saving, places=10,
+                                       msg=str((delta, length, config, coupled, j)))
         # Clip all image margins: the source is at a corner of the endpoint rectangle.
         for delta, length, radius, beta in itertools.product((0, 1), range(1, 25), (1, 2), (0, 1, 2, 5)):
             points, mask = oriented_staircase(length, delta, 0)
@@ -940,7 +942,8 @@ class PropagationChecks(unittest.TestCase):
         # of the order algebra; B/C and both phases depend on the original input.
         step = 1e-25
         for delta, radius, layers, beta, coupled in itertools.product((0, 1), (0, 1), (1, 2),
-                                                                     (0, 1, 2), (False, True)):
+                                                                     (0, .25, 1, math.sqrt(2), 2, math.pi),
+                                                                     (False, True)):
             length = 10
             points, mask = oriented_staircase(length, delta, radius + 3)
 
@@ -956,7 +959,10 @@ class PropagationChecks(unittest.TestCase):
                     v = v + np.where(mask, 1., epsilon ** beta) * out
                 return v[points[-1]].imag / step
 
-            small, large = run(1e-7), run(3e-7)
+            # Real prices can have sub-unit exponent gaps. Use a scale where
+            # their corrections vanish, while the leading tangent stays normal.
+            epsilon = 1e-24 if beta not in (0, 1, 2) else 1e-7
+            small, large = run(epsilon), run(3 * epsilon)
             measured = math.log(large / small) / math.log(3)
             deficit = (length + 1 - delta) // 2 + delta - (radius + 2) * layers
             want = min(beta * h + 2 * max(0, deficit - h) for h in range(layers))
@@ -1348,6 +1354,156 @@ class PropagationChecks(unittest.TestCase):
                 deficit = (length + 1 - delta) // 2 + delta - (3 * pairs - 1) * layers
                 expected = min(beta * h + 2 * max(0, deficit - h) for h in range(layers))
                 self.assertEqual(derivative[points[-1]], expected)
+
+    def test_exact_junction_footprint_and_progress(self):
+        rng = np.random.default_rng(1207)
+        configurations = ((3, ((1, 0), (0, 1)), ((-1, 0), (0, -1))),
+                          (4, ((2, 0), (1, 1)), ((-1, -1), (0, -2))),
+                          (3, (), ((-1, 0), (0, -1))))
+        for size, steps1, steps2 in configurations:
+            sites = list(itertools.product(range(size), repeat=2))
+            index = {site: i for i, site in enumerate(sites)}
+            count, eye = len(sites), np.eye(len(sites))
+
+            def adjacency(step):
+                matrix = np.zeros((count, count))
+                for p, site in enumerate(sites):
+                    child = tuple(a + b for a, b in zip(site, step))
+                    if child in index:
+                        matrix[index[child], p] = 1
+                return matrix
+
+            local = sum((adjacency(step) for step in ((0, 0), (1, -1), (-1, 0))),
+                        np.zeros((count, count)))
+            for irregular in (False, True):
+                directions = [[adjacency(step) for step in steps] for steps in (steps1, steps2)]
+                if irregular:
+                    directions = [[matrix * (rng.random(matrix.shape) > .2) for matrix in group]
+                                  for group in directions]
+                a1, a2 = [sum(group, np.zeros((count, count))) for group in directions]
+                for coupled, trial in itertools.product((False, True), range(20)):
+                    if trial < 2:
+                        mask = np.full(count, bool(trial))
+                    elif trial < 4:
+                        mask = (np.arange(count) == count // 2) if trial == 2 else (np.arange(count) != count // 2)
+                    else:
+                        mask = rng.random(count) > .45
+                    m, wall = np.diag(mask), np.diag(~mask)
+
+                    def phase_kernel(group):
+                        groups = [sum(group, np.zeros((count, count)))] if coupled else group
+                        result = np.zeros((count, count))
+                        for matrix in groups:
+                            term = matrix.copy()
+                            for _ in range(count):
+                                result += term
+                                term = matrix @ m @ term
+                        return result
+
+                    q1, q2 = [phase_kernel(group) for group in directions]
+                    junction = m @ a2 @ wall @ a1 @ m
+                    enumerated = np.zeros((count, count), bool)
+                    for x in np.flatnonzero(~mask):
+                        incoming, outgoing = (a1[x] > 0) & mask, (a2[:, x] > 0) & mask
+                        enumerated |= outgoing[:, None] & incoming[None, :]
+                    np.testing.assert_array_equal(junction > 0, enumerated)
+                    raw = eye + m @ (q1 + q2 @ q1) @ m
+                    masked = eye + m @ (q1 + q2 @ m @ q1) @ m
+                    inside = mask[:, None] & mask[None, :]
+                    np.testing.assert_array_equal(raw[~inside], eye[~inside])
+                    self.assertTrue(np.all(raw >= masked))
+                    self.assertTrue(np.all((junction > 0) <= (raw > 0)))
+                    if coupled:
+                        # Independent matrix expansion checks the full wall
+                        # factorization for the positive all-path carrier.
+                        k1, k2 = m + m @ q1 @ m, m + m @ q2 @ m
+                        np.testing.assert_allclose(raw - masked, k2 @ junction @ k1, atol=1e-10)
+                    full = raw @ m @ local @ m
+                    for tau in tuple(itertools.product((-1, 1), repeat=2)) + ((2, -3), (3, 3)):
+                        potential = np.array(sites, dtype=float) @ tau
+                        progress = potential[:, None] - potential[None, :]
+                        phase_progress = [np.max(progress[(q > 0) & inside], initial=0.) for q in (q1, q2)]
+                        extra = np.max(progress[junction > 0], initial=0.)
+                        step_support = [np.max(progress[a > 0], initial=-math.inf) for a in (a1, a2)]
+                        self.assertLessEqual(extra, max(0., sum(step_support)))
+                        if steps1 == ((1, 0), (0, 1)):
+                            self.assertLessEqual(extra, max(tau) - min(tau))
+                            if tau[0] == tau[1]:
+                                self.assertEqual(extra, 0)
+                        local_support = max(np.dot(tau, step) for step in ((0, 0), (1, -1), (-1, 0)))
+                        bound = local_support + sum(phase_progress) + extra
+                        self.assertLessEqual(np.max(progress[full > 0], initial=0.), bound)
+
+    def test_real_weighted_profiles_and_analytic_closure(self):
+        # Retain independent attenuation variables before specializing to real
+        # powers. Matrix evaluation is independent of the formal convolution.
+        first = [[{(0, 0): 1., (1, 0): 2.}, {(0, 1): 3.}],
+                 [{(1, 0): 1.}, {(0, 0): 2.}],
+                 [{}, {(0, 2): 4.}]]
+        second = [[{(0, 1): 2.}, {(0, 0): 1.}, {(1, 0): 1.}],
+                  [{(0, 0): 3.}, {(2, 0): 2.}, {(0, 0): 1.}]]
+        combined = [[{} for _ in range(2)] for _ in range(2)]
+        for q, p, k in itertools.product(range(2), range(2), range(3)):
+            for left, a in second[q][k].items():
+                for right, b in first[k][p].items():
+                    key = tuple(x + y for x, y in zip(left, right))
+                    combined[q][p][key] = combined[q][p].get(key, 0.) + a * b
+
+        for weights in ((.25, .5), (.3, math.sqrt(2)), (math.sqrt(2), math.pi / 5)):
+            def cost(index):
+                return math.fsum(x * y for x, y in zip(index, weights))
+
+            def order(profile):
+                return min(map(cost, profile), default=math.inf)
+
+            def evaluate(profile, epsilon):
+                return sum(a * epsilon ** cost(index) for index, a in profile.items())
+
+            for q, p in itertools.product(range(2), repeat=2):
+                profile = combined[q][p]
+                kappa = min(order(second[q][k]) + order(first[k][p]) for k in range(3))
+                self.assertAlmostEqual(order(profile), kappa)
+                leading = sum(a for index, a in profile.items() if abs(cost(index) - kappa) < 1e-12)
+                higher = {index: a for index, a in profile.items() if cost(index) > kappa + 1e-12}
+                gap = min((cost(index) - kappa for index in higher), default=1.)
+                for epsilon in (.001, .1, .8, 1.):
+                    value = evaluate(profile, epsilon)
+                    self.assertLessEqual(value / sum(profile.values()), epsilon ** kappa + 1e-14)
+                    # Directly sum higher terms: avoids subtraction cancellation.
+                    remainder = evaluate(higher, epsilon)
+                    self.assertLessEqual(remainder, sum(higher.values()) * epsilon ** (kappa + gap) + 1e-14)
+                    self.assertAlmostEqual(value, leading * epsilon ** kappa + remainder)
+            for epsilon in (.001, .2, 1.):
+                left = np.array([[evaluate(e, epsilon) for e in row] for row in second])
+                right = np.array([[evaluate(e, epsilon) for e in row] for row in first])
+                actual = np.array([[evaluate(e, epsilon) for e in row] for row in combined])
+                np.testing.assert_allclose(actual, left @ right, atol=1e-14)
+
+        # A noninteger gap needs its actual Delta, not a unit-order remainder.
+        for epsilon in (1e-3, 1e-6, 1e-12):
+            value = 2 * epsilon ** .4 + 3 * epsilon ** .7
+            remainder = value - 2 * epsilon ** .4
+            self.assertAlmostEqual(remainder / epsilon ** .7, 3., places=10)
+
+        # The full nonlinear derivative includes original-input gates and RMS
+        # normalization. Distinct monomials at the same weighted degree add;
+        # cancellation on one parameter hyperplane raises the leading order.
+        for rate, theta, source in itertools.product((.5, math.sqrt(2) / 2), (-2., 1., 3.), (.3, 1.1)):
+            def tangent(epsilon):
+                z0, z1, z2 = epsilon ** rate, epsilon ** (2 * rate), epsilon ** (math.pi / 4)
+                u = source + 1e-25j
+                carrier = (theta * z0 ** 2 - z1) * u + 2 * z0 * z1 * u ** 2
+                reference = 1 + z2 * u
+                output = np.tanh((1 + .2 * u) * carrier) / np.sqrt(.3 + .5 * (carrier ** 2 + reference ** 2))
+                return output.imag / 1e-25
+
+            kappa = (3 if theta == 1 else 2) * rate
+            coefficient = ((2 * (2 * source + .6 * source ** 2)) if theta == 1
+                           else (theta - 1) * (1 + .4 * source)) / math.sqrt(.8)
+            epsilon = 1e-12
+            small, large = tangent(epsilon), tangent(3 * epsilon)
+            self.assertAlmostEqual(small / epsilon ** kappa, coefficient, delta=2e-5 * abs(coefficient))
+            self.assertAlmostEqual(math.log(large / small) / math.log(3), kappa, delta=2e-5)
 
     def test_polynomial_profile_and_minplus(self):
         first = [[[1., 0., 2.], [0., 3.]],

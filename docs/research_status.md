@@ -78,6 +78,18 @@ $$
 独立轴及 masked 接缝的旧精确式作为这一计算的直接对照保留：初始 A 时分别为
 $\lceil\ell/(2R+1)\rceil$ 与 $\lceil\ell/(2R+2)\rceil$。
 卷积不再限定各轴同半径。任意有限局部 footprint 以其支撑函数替代粗略的 dR；
+墙外阶段接缝也改用实际步边 $E_1,E_2$ 的精确集合
+$\mathcal J_{12}(\mathcal S)=\{(y,z)\in\mathcal S^2:\exists x\notin\mathcal S,(y,x)\in E_1,(x,z)\in E_2\}$。
+每一对都由两次 strict fresh injection 取等；其最大进度
+$j_{12}=\max(\{0\}\cup\{\langle\tau,z-y\rangle:(y,z)\in\mathcal J_{12}\})$
+替换原来统一的“+2”。完整进度上界收紧为 $[h_K(\tau)+s_{\mathcal F_1}+s_{\mathcal F_2}+j_{12}]_+$，
+同一式计入外侧 identity residual 的零进度。
+对相反最近邻 phases，$j_{12}$ 至多为 $\sigma_m\tau_m$ 的极差；取 orthant 方向后，同向时恰为零，
+异向时才可能达到 2。这统一了方向偏置、真实墙几何、非单位步长和不均匀 stencil，
+没有插入实际不存在的空 phase 或转弯。
+raw phase 关系的组合现显式保留入口、接缝和出口 mask，以及实际 identity residual，
+用 $I\cup(Q_{\mathcal S}Q_1Q_{\mathcal S})\cup(Q_{\mathcal S}Q_2Q_MQ_1Q_{\mathcal S})$
+给出完整正载体关系，避免把边界内的简写当成整个网格的关系。
 循环阶梯的矩形半径也有精确闭式：r 为最小半径，b 个轴取此值，它们在起始周期内的位置为
 $q_1<\cdots<q_b$，则 L 层的最远位置恰为
 $drL+d\lfloor(L-1)/b\rfloor+q_{1+((L-1)\bmod b)}$。
@@ -174,6 +186,14 @@ $w_{\eta,a}=(1-\eta)w_a^*+\eta/(d+1)$，再分解 $\rho_\eta=\sum_aw_{\eta,a},r_
 
 profile 的最低阶由 min-plus 运算，正首项为 $a_\kappa\epsilon^\kappa$，
 $P(\epsilon)/P(1)=\mathbb E[\epsilon^K]\le\epsilon^\kappa$；带符号向量及完整 Jacobian 使用范数包络。
+本轮把附录原先的整数墙价格推广到任意非负实数，统一式和取等构造保持成立。
+有限 profile 是非负实数次幂的有限和；次项使用实际指数间隙 $\Delta>0$，
+即 $a_\kappa\epsilon^\kappa+O(\epsilon^{\kappa+\Delta})$，不再误用固定的 $+1$。
+完整选择性计算统一写为 $H(\theta,\epsilon^{r_1},\ldots,\epsilon^{r_m})$，有限权重 $r_j>0$、H 解析。
+这份表示在逐点解析运算、payload 求导及 block 复合下封闭，包括正 regularizer 的 RMS/LN。
+加权次数 $r\cdot\alpha$ 局部有限，同次数的 Taylor 系数先相加，得到关于参数的解析首项系数。
+正见证使其非恒零，因此首项阶仍在几乎处处参数下取等；特殊参数相消时则自动进入下一阶。
+深度—渗透率、完整 Jacobian 和任务误差式由此对实数价格使用同一证明，没有增加隔离假设。
 
 ### 从合成到真实及通用 CV：可达到的任务信息前沿
 
@@ -428,10 +448,10 @@ protocol 2 与旧协议隔离，旧权重评估显式用 legacy=True；新 b0 �
 
     python -B explore3d/theory/check_propagation_laws.py
 
-30 组检查全部通过，最近一次全量耗时 32.031 秒：
+32 组检查全部通过，最近一次全量耗时 28.843 秒：
 800 个正标量精确深度；有限 stencil 依赖；8963 个尺度/offset/初始相位案例；
-7680 个完整选择性 value/tangent 前沿；1536 个异构 block 与 1152 个无 margin 边界案例；
-48 个真实非线性递归的复数导数阶；多路径增益/概率/变分式与 KL 分解；正矩阵 resolvent；
+7680 个完整选择性 value/tangent 前沿；2304 个异构 block 与 1152 个无 margin 边界案例；
+96 个真实非线性递归的复数导数阶，包含分数及无理数价格；多路径增益/概率/变分式与 KL 分解；正矩阵 resolvent；
 common RMS/affine normalization 的输入恢复、相关输入的任务信息增量；
 以及原有多项式、signed gain、有限参数最优值和奇异干扰恢复检查。
 新增 423 套各向异性配置的 8460 个 prefix、120 套完整二维交错层级的 570 个中间阶段；
@@ -456,6 +476,11 @@ common RMS/affine normalization 的输入恢复、相关输入的任务信息增
 36 套 RMS/LN 的范数、完整归一化 Jacobian 与实际 head 投影证书；
 7 套 cross-entropy 的 primal/dual 取等证书，另核对 prior/conditional entropy 两端；
 180 套带权二分类冲突图，与所有顶点覆盖枚举、独立增广流和实际扩展读出比较，另查 3 个临界阈值案例。
+新增 3 套实数权重的多元 profile 矩阵复合、最低阶和实际余项间隙，以及 12 套带归一化的解析复合完整导数；
+同次数项合并、参数相消后升阶与分数阶余项均单独核对。
+240 套正载体计算核验精确接缝集合，覆盖单位/非单位步长、不均匀边和空 phase；
+1440 个方向预算核对完整 raw 组合、masked 组合、局部混合和实际可达进度；
+全开、全闭、单个结构点和单个墙点均显式检查入口/出口 mask 与外侧残差。
 有限检查用于找反例与回归，完整数学证明另写入本地稿。
 
 本地稿已同步主文与证明，历史表图未改数值。正文和 Impact Statement 保持 8 页，全文 50 页；
@@ -470,6 +495,12 @@ ICML 空脚注 anchor 的既有提示保留，不影响公式、引用或排版�
 本地新水网和数据准备原型保留原状，不能据文件存在宣称实验完成。
 
 ## 5. 后续顺序
+
+本轮已重新核对主定理的 product-domain 依赖、正载体/归一化取等、generic 首项、显式 sweep 覆盖、
+增益—选择性分解、有限 logit 最优值和严格阶段组合。
+完成了实数价格的统一闭合证明、精确接缝进度和整个网格上的 mask/残差关系修正。
+下一步优先审查多源任务中实际读出能观察的信息：分析时固定的全局背景与真正提供给 head 的输入，
+应在同一条件投影中精确计账，并核对一般任务的最优误差与现有真实任务映射。
 
 1. 以完整计算的传播 profile 为主轴重推全稿，核对控制依赖、连续选择性、多个源和逐层组合。
    将“能否到达、到达多少、需要多少层和资源”写成相互兼容的精确结论，补齐上下界之间的每个构造。
