@@ -936,6 +936,295 @@ class PropagationChecks(unittest.TestCase):
                     else:
                         np.testing.assert_allclose(pair, 0, atol=2e-14)
 
+    def test_controlled_information_identity(self):
+        # Freeze the controller in the program on the original product domain.
+        # The observable transcript records both the selected sites and values.
+        inputs = list(itertools.product((-1., 1.), repeat=3))
+        weights = np.arange(1., len(inputs) + 1)
+        weights /= weights.sum()
+        atoms, probabilities, targets, features, transcripts, full = [], [], [], [], [], []
+        for x, weight in zip(inputs, weights):
+            configuration = int(x[0] != x[2])
+            selected = (configuration, True, False)
+            transcript = (configuration, selected, tuple(v if keep else 0. for v, keep in zip(x, selected)))
+            feature = x[1] + configuration * x[0]
+            for noise in (-.3, .3):
+                atoms.append(x)
+                probabilities.append(weight / 2)
+                targets.append(2 * x[0] - x[1] + 3 * x[0] * x[2] + noise)
+                features.append(feature)
+                transcripts.append(transcript)
+                full.append(x)
+        probability, y, f = map(np.asarray, (probabilities, targets, features))
+
+        def project(keys):
+            result = np.empty(len(y))
+            for key in set(keys):
+                selected = np.array([item == key for item in keys])
+                result[selected] = np.dot(probability[selected], y[selected]) / probability[selected].sum()
+            return result
+
+        mt, mf, mx = project(transcripts), project(features), project(full)
+        prediction = .7 * f + .2
+        supplied = np.dot(probability, (y - mt) ** 2)
+        compressed = np.dot(probability, (mt - mf) ** 2)
+        decoded = np.dot(probability, (mf - prediction) ** 2)
+        self.assertAlmostEqual(np.dot(probability, (y - prediction) ** 2), supplied + compressed + decoded)
+        self.assertGreater(supplied, np.dot(probability, (y - mx) ** 2))
+        self.assertGreater(compressed, 0)
+        self.assertGreater(decoded, 0)
+        # Nested transcript increments are exact, without assuming that a
+        # compressed residual sum retains the preceding feature vector.
+        coarse_keys = [(x[1],) for x in atoms]
+        intermediate = [(x[1], int(x[0] != x[2])) for x in atoms]
+        m0, m1 = project(coarse_keys), project(intermediate)
+        for before, after in ((m0, m1), (m1, mt), (mt, mx)):
+            self.assertAlmostEqual(np.dot(probability, (y - before) ** 2)
+                                   - np.dot(probability, (y - after) ** 2),
+                                   np.dot(probability, (after - before) ** 2))
+
+    def test_conditional_task_quantizer(self):
+        # Enumerate all encoders of the observation, not of the unobserved label.
+        # Compare with independent ordered partitions of its posterior means.
+        context_weights = (.4, .6)
+        distributions = ((.1, .2, .3, .4), (.35, .15, .4, .1))
+        posterior_means = ((-2., -.5, .3, 2.1), (8., 9.7, 10.4, 12.))
+        noise = .3
+        for codes in (1, 2, 3):
+            direct, posterior = 0., 0.
+            for context_mass, probabilities, means in zip(context_weights, distributions, posterior_means):
+                probabilities, means = np.array(probabilities), np.array(means)
+                best = math.inf
+                for assignment in itertools.product(range(codes), repeat=4):
+                    loss = 0.
+                    for code in range(codes):
+                        selected = np.array(assignment) == code
+                        if not selected.any():
+                            continue
+                        center = np.dot(probabilities[selected], means[selected]) / probabilities[selected].sum()
+                        # Exact expectation over the two possible noisy labels.
+                        loss += .5 * sum(np.dot(probabilities[selected], (means[selected] + n - center) ** 2)
+                                         for n in (-noise, noise))
+                    best = min(best, loss)
+                ordered = math.inf
+                for used in range(1, codes + 1):
+                    for cuts in itertools.combinations(range(1, 4), used - 1):
+                        loss = 0.
+                        bounds = (0,) + cuts + (4,)
+                        for left, right in zip(bounds, bounds[1:]):
+                            mass, values = probabilities[left:right], means[left:right]
+                            center = np.dot(mass, values) / mass.sum()
+                            loss += np.dot(mass, (values - center) ** 2)
+                        ordered = min(ordered, loss)
+                direct += context_mass * best
+                posterior += context_mass * ordered
+            self.assertAlmostEqual(direct, noise ** 2 + posterior)
+
+    def test_finite_control_and_partial_arrival_optimum(self):
+        # Existing strict serialization + constant probes makes the selected
+        # configuration observable at the query without receiving its index.
+        for codes, alpha, amplitude in itertools.product((1, 2, 4, 7), (.2, .6, 1.), (.5, 2.)):
+            retention = .6
+            helpers = list(range(codes - 1))
+            query, source = codes - 1, codes
+            levels = np.array([sum(retention ** k for k in range(j)) for j in range(codes)])
+            risk = 0.
+            intervals = np.linspace(-amplitude, -amplitude + 2 * amplitude * alpha, codes + 1)
+            for code, (left, right) in enumerate(zip(intervals, intervals[1:])):
+                for location in (-1 / math.sqrt(3), 1 / math.sqrt(3)):
+                    payload = (left + right) / 2 + (right - left) * location / 2
+                    order = helpers[:code] + [query] + helpers[code:] + [source]
+                    injection = np.zeros((codes + 1, 3))
+                    injection[helpers, 2] = 1.
+                    injection[source, :2] = payload, 1.
+                    state = np.zeros(3)
+                    observed = None
+                    for index, site in enumerate(order):
+                        if index:
+                            state = retention * state + injection[order[index - 1]]
+                        if site == query:
+                            # A fresh anchor and reference preserve the code
+                            # through arbitrary common affine normalization.
+                            feature = np.r_[state, 1., 0.]
+                            normalized = (feature - feature.mean()) / math.sqrt(feature.var() + .01) + .7
+                            observed = (normalized[:3] - normalized[-1]) / (normalized[-2] - normalized[-1])
+                    self.assertAlmostEqual(observed[1], 0.)
+                    decoded_code = int(np.argmin(abs(levels - observed[2])))
+                    self.assertEqual(decoded_code, code)
+                    estimate = (intervals[code] + intervals[code + 1]) / 2
+                    risk += alpha / codes / 2 * (payload - estimate) ** 2
+            if alpha < 1:
+                left, right = intervals[-1], amplitude
+                for location in (-1 / math.sqrt(3), 1 / math.sqrt(3)):
+                    payload = (left + right) / 2 + (right - left) * location / 2
+                    # The one arrived configuration puts source immediately
+                    # before query. The same value/indicator read-out is exact.
+                    feature = np.array([payload, 1., 0., 1., 0.])
+                    normalized = (feature - feature.mean()) / math.sqrt(feature.var() + .01) + .7
+                    recovered = (normalized[0] - normalized[-1]) / (normalized[1] - normalized[-1])
+                    self.assertAlmostEqual(recovered, payload)
+            self.assertAlmostEqual(risk, amplitude ** 2 * alpha ** 3 / (3 * codes ** 2))
+
+    def test_mst_control_precision_attainment(self):
+        # A chain of nearest-neighbour square gadgets has only m variable
+        # edges, yet all 2^m MSTs are observed by an ordinary tree recurrence.
+        # The payload source is separated by one hard wall in every tree.
+        for changed in range(1, 7):
+            junctions = [(j, j) for j in range(changed + 1)]
+            helpers = [(j + 1, j) for j in range(changed)]
+            backups = [(j, j + 1) for j in range(changed)]
+            query = junctions[-1]
+            wall, source = (changed + 1, changed), (changed + 2, changed)
+            core = junctions + helpers + backups + [wall, source]
+            # Complete the entire rectangular feature grid by a fixed pendant
+            # forest. Every remaining grid edge is expensive and stays unused.
+            vertices = list(itertools.product(range(changed + 3), range(changed + 1)))
+            indices = {v: j for j, v in enumerate(vertices)}
+            occupied = set(core)
+            ready = deque(core)
+            forest = []
+            while ready:
+                x = ready.popleft()
+                for axis, sign in itertools.product((0, 1), (-1, 1)):
+                    y = tuple(v + (sign if j == axis else 0) for j, v in enumerate(x))
+                    if y in indices and y not in occupied:
+                        occupied.add(y)
+                        ready.append(y)
+                        forest.append((0., x, y))
+            core_edges = {frozenset((junctions[i], point)) for i in range(changed)
+                          for point in (helpers[i], backups[i])}
+            core_edges |= {frozenset((point, junctions[i + 1])) for i in range(changed)
+                           for point in (helpers[i], backups[i])}
+            core_edges |= {frozenset((query, wall)), frozenset((wall, source))}
+            selected_edges = core_edges | {frozenset((x, y)) for _, x, y in forest}
+            unused = []
+            for x in vertices:
+                for axis in (0, 1):
+                    y = tuple(v + int(j == axis) for j, v in enumerate(x))
+                    if y in indices and frozenset((x, y)) not in selected_edges:
+                        unused.append((10., x, y))
+            patterns = set()
+            risk = 0.
+            bins = 1 << changed
+            for code, location in itertools.product(range(bins), (-1 / math.sqrt(3), 1 / math.sqrt(3))):
+                unit = (code + .5 + .5 * location) / bins
+                payload = 2 * unit - 1
+                edges = []
+                for i in range(changed):
+                    edges.extend(((0., junctions[i], helpers[i]),
+                                  (0., junctions[i], backups[i]),
+                                  (1., helpers[i], junctions[i + 1])))
+                    cost = 1 - .5 * math.sin((2 ** (changed - i)) * math.pi * unit)
+                    edges.append((cost, backups[i], junctions[i + 1]))
+                edges.extend(((0., query, wall), (0., wall, source)))
+                edges.extend(forest + unused)
+                for _, x, y in edges:
+                    self.assertEqual(sum(abs(a - b) for a, b in zip(x, y)), 1)
+                # Independent Kruskal selection, with fixed global edge priority.
+                roots = list(range(len(vertices)))
+
+                def find(i):
+                    while roots[i] != i:
+                        i = roots[i]
+                    return i
+
+                tree = [[] for _ in vertices]
+                selected = []
+                for edge_index in sorted(range(len(edges)), key=lambda k: (edges[k][0], k)):
+                    _, x, y = edges[edge_index]
+                    ix, iy = indices[x], indices[y]
+                    rx, ry = find(ix), find(iy)
+                    if rx != ry:
+                        roots[rx] = ry
+                        tree[ix].append(iy)
+                        tree[iy].append(ix)
+                        selected.append(edge_index)
+                patterns.add(tuple(sorted(selected)))
+                parent = {indices[query]: -1}
+                order = [indices[query]]
+                for x in order:
+                    for y in tree[x]:
+                        if y not in parent:
+                            parent[y] = x
+                            order.append(y)
+                # Two probes per bit: helper and its lower-left junction.
+                lanes = 2 * changed + 3
+                injection = np.zeros((len(vertices), lanes))
+                for i in range(changed):
+                    injection[indices[helpers[i]], 2 * i] = 1.
+                    injection[indices[junctions[i]], 2 * i + 1] = 1.
+                injection[indices[source], -3:-1] = payload, 1.
+                message = np.zeros_like(injection)
+                arriving = np.zeros_like(injection)
+                retention = .6
+                for x in reversed(order):
+                    gate = 0. if vertices[x] == wall else retention
+                    message[x] = injection[x] + gate * arriving[x]
+                    if parent[x] >= 0:
+                        arriving[parent[x]] += message[x]
+                observed = arriving[indices[query]]
+                self.assertAlmostEqual(observed[-3], 0.)
+                self.assertAlmostEqual(observed[-2], 0.)
+                normalized = (observed - observed.mean()) / math.sqrt(observed.var() + .01) + .3
+                contrast = normalized - normalized[-1]
+                decoded = 0
+                for i in range(changed):
+                    ratio = contrast[2 * i] / contrast[2 * i + 1]
+                    bit = int(ratio > 1)
+                    self.assertAlmostEqual(ratio, 1 / retention if bit else retention)
+                    decoded += bit << i
+                self.assertEqual(decoded, code)
+                estimate = -1 + 2 * (decoded + .5) / bins
+                risk += (payload - estimate) ** 2 / (2 * bins)
+            self.assertEqual(len(patterns), bins)
+            self.assertAlmostEqual(risk, 1 / (3 * 4 ** changed))
+
+    def test_adaptive_control_residual_attainment(self):
+        # Actual strict scans generate each stage's code. Fresh lane groups
+        # and identity residuals retain all earlier codes through normalization.
+        for budgets in ((1, 1), (1, 2), (2, 1, 2), (3, 1)):
+            total_bits = sum(budgets)
+            bins = 1 << total_bits
+            risk = 0.
+            for index, location in itertools.product(range(bins), (-1 / math.sqrt(3), 1 / math.sqrt(3))):
+                payload = -1 + 2 * (index + .5 + .5 * location) / bins
+                query_feature = np.zeros(3 * len(budgets))
+                offset = 0
+                for stage, bits in enumerate(budgets):
+                    codes = 1 << bits
+                    digit = (index >> offset) & (codes - 1)
+                    helpers = list(range(codes - 1))
+                    query, source = codes - 1, codes
+                    order = helpers[:digit] + [query] + helpers[digit:] + [source]
+                    injection = np.zeros((codes + 1, 3))
+                    injection[helpers, 2] = 1.
+                    injection[source, :2] = payload, 1.
+                    state = np.zeros(3)
+                    for j, site in enumerate(order):
+                        if j:
+                            state = .6 * state + injection[order[j - 1]]
+                        if site == query:
+                            self.assertAlmostEqual(state[0], 0.)
+                            self.assertAlmostEqual(state[1], 0.)
+                            probe = state[2]
+                    # Only the fresh group's new output is nonzero. Older
+                    # groups have identity residuals; each has its own reference.
+                    query_feature[3 * stage:3 * stage + 3] = probe, 1., 0.
+                    query_feature = ((query_feature - query_feature.mean())
+                                     / math.sqrt(query_feature.var() + .01) + .4 * stage)
+                    offset += bits
+                decoded, offset = 0, 0
+                for stage, bits in enumerate(budgets):
+                    probe, anchor, reference = query_feature[3 * stage:3 * stage + 3]
+                    value = (probe - reference) / (anchor - reference)
+                    levels = [(1 - .6 ** j) / (1 - .6) for j in range(1 << bits)]
+                    decoded += int(np.argmin(np.abs(np.array(levels) - value))) << offset
+                    offset += bits
+                self.assertEqual(decoded, index)
+                estimate = -1 + 2 * (decoded + .5) / bins
+                risk += (payload - estimate) ** 2 / (2 * bins)
+            self.assertAlmostEqual(risk, 1 / (3 * 4 ** total_bits))
+
     def test_strict_phase_seed_and_image_boundary(self):
         for length in (5, 10, 19):
             points, mask = staircase(length, 0)
