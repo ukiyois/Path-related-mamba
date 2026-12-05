@@ -24,7 +24,8 @@ Current progress and the plan for the next steps, for collaborators (in Chinese)
   - theory checks on the CPU: `theory/` (complete selective value/tangent propagation, exact depth/permeability
     frontiers and exact finite-image seeds, anisotropic kernels and interleaved feature scales, all-path/dense-query
     routing, fixed fresh-injection ports, finite softmax, normalized source recovery, controlled task-risk
-    decompositions and finite order/MST-controller precision, plus historical city-map support audits);
+    decompositions, finite order/MST-controller precision, exact decoding budgets and metric regression/log-loss/margin
+    frontiers, plus historical city-map support audits);
   - published mixers wrapped from their official code: `zoo2d_ext.py`, `zoo2d.py`;
   - data preparation: `explore3d/data/`; result tables: `explore3d/summ_*.py`.
 - `third_party/`: `baselines.txt` pins the official repositories; `fetch_baselines.sh` clones them;

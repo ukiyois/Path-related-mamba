@@ -332,6 +332,72 @@ def visit_flow(supplies, entries, adjacency, demands):
     return needed - sent <= tolerance, visits, spatial, used
 
 
+def decoding_budget_curve(amplitude, source_bounds, readout_lip, diameter):
+    """Exact uniform-source optimum for branch slopes, head norm and range."""
+    deficit = np.maximum(0., 1 - readout_lip * np.asarray(source_bounds, dtype=float))
+    chi = 0. if np.any(deficit == 0) else 1 / np.sum(1 / deficit)
+    radius = min(amplitude, readout_lip * diameter / 2)
+    if radius >= amplitude * (1 - chi):
+        risk = amplitude ** 2 * chi ** 2 / 3
+    else:
+        risk = ((amplitude - radius) ** 3 + chi ** 2 * radius ** 3 / (1 - chi) ** 2) / (3 * amplitude)
+    return risk, chi, radius
+
+
+def lipschitz_regression(features, targets, weights, budget):
+    """Small exact QP oracle: enumerate active forests, return a dual certificate.
+
+    Identical features are merged with their irreducible target variance.
+    The active incidence vectors have rank at most n-1; a forest basis suffices.
+    This is a finite correctness oracle, not a large-data solver.
+    """
+    support, inverse = np.unique(np.asarray(features), axis=0, return_inverse=True)
+    targets, weights = np.asarray(targets), np.asarray(weights)
+    count = len(support)
+    mass = np.bincount(inverse, weights=weights)
+    means = np.bincount(inverse, weights=weights * targets) / mass
+    noise = np.dot(weights, (targets - means[inverse]) ** 2)
+    pairs = [(i, j) for i in range(count) for j in range(count) if i != j]
+    if not pairs:
+        return means[inverse], noise, 0.
+    incidence = np.array([np.eye(count)[i] - np.eye(count)[j] for i, j in pairs])
+    distances = np.array([np.linalg.norm(support[i] - support[j]) for i, j in pairs])
+    tolerance = 2e-9 * (1 + np.max(abs(means)) + budget * np.max(distances))
+    for size in range(count):
+        for chosen in itertools.combinations(range(len(pairs)), size):
+            roots = list(range(count))
+            forest = True
+            for edge in chosen:
+                i, j = pairs[edge]
+                while roots[i] != i:
+                    i = roots[i]
+                while roots[j] != j:
+                    j = roots[j]
+                if i == j:
+                    forest = False
+                    break
+                roots[i] = j
+            if not forest:
+                continue
+            if chosen:
+                matrix = incidence[list(chosen)]
+                gram = (matrix / mass) @ matrix.T
+                multipliers = 2 * np.linalg.solve(gram, matrix @ means - budget * distances[list(chosen)])
+                divergence = matrix.T @ multipliers
+                fitted = means - divergence / (2 * mass)
+                if np.min(multipliers) < -tolerance:
+                    continue
+                penalty = budget * np.dot(multipliers, distances[list(chosen)])
+            else:
+                fitted = means.copy()
+                divergence, penalty = np.zeros(count), 0.
+            if np.any(incidence @ fitted - budget * distances > tolerance):
+                continue
+            dual = np.dot(divergence, means) - np.sum(divergence ** 2 / (4 * mass)) - penalty
+            return fitted[inverse], noise, dual
+    raise AssertionError("No active-forest optimality certificate found")
+
+
 def finite_seed_order(shape, source, pairs, prices, coupled):
     """Exact one-edge reverse seed, with all local radii zero."""
     height, width = shape
@@ -1484,6 +1550,213 @@ class PropagationChecks(unittest.TestCase):
         self.assertAlmostEqual(-np.sum(counts[support] * np.log(optimal[support])), bound)
         # A cue that fixes each next axis reduces conditional entropy to zero.
         self.assertGreater(bound / counts.sum(), 0)
+
+    def test_joint_decoding_budget_curve(self):
+        cases = ((0.,), (.2,), (.8,), (0., 0.), (0., .2, .5), (.15, .4, .8), (1.5, .2))
+        for bounds, lip, diameter, amplitude in itertools.product(cases, (0., .2, 1., 3.),
+                                                                 (0., .2, 2., 20.), (.5, 2.)):
+            sharp, chi, radius = decoding_budget_curve(amplitude, bounds, lip, diameter)
+            slopes = np.minimum(1., lip * np.array(bounds))
+            deficits = 1 - slopes
+            if np.any(deficits == 0):
+                chosen = int(np.argmin(deficits))
+                slopes, deficits, centers = np.array([1.]), np.array([0.]), np.array([0.])
+                active_bounds = np.array([bounds[chosen]])
+            else:
+                active_bounds = np.array(bounds)
+                if radius >= amplitude * (1 - chi):
+                    widths = 2 * amplitude * chi / deficits
+                    centers = -amplitude + np.cumsum(widths) - widths / 2
+                else:
+                    threshold = radius * chi / (1 - chi)
+                    widths = 2 * threshold / deficits
+                    centers = -radius - threshold + np.cumsum(widths) - widths / 2
+            if lip > 0:
+                self.assertTrue(np.all(slopes / lip <= active_bounds + 1e-12))
+                self.assertLessEqual(2 * radius / lip, diameter + 1e-12)
+            # Integrate the attaining clipped affine carriers independently.
+            # Add every clipping and equal-loss breakpoint, then two-point
+            # Gauss integration is exact on each quadratic piece.
+            breaks = {-amplitude, amplitude}
+            for slope, deficit, center in zip(slopes, deficits, centers):
+                if slope:
+                    for sign in (-1, 1):
+                        point = (sign * radius - deficit * center) / slope
+                        if -amplitude < point < amplitude:
+                            breaks.add(float(point))
+            coarse = sorted(breaks)
+            for left, right in zip(coarse, coarse[1:]):
+                middle = (left + right) / 2
+                raw = slopes * middle + deficits * centers
+                linear = np.where(abs(raw) <= radius, slopes, 0.)
+                constant = np.where(abs(raw) <= radius, deficits * centers, np.clip(raw, -radius, radius))
+                for i, j in itertools.combinations(range(len(slopes)), 2):
+                    for a, b in ((linear[i] - linear[j], constant[i] - constant[j]),
+                                 (2 - linear[i] - linear[j], -constant[i] - constant[j])):
+                        if abs(a) > 1e-14:
+                            point = -b / a
+                            if left < point < right:
+                                breaks.add(float(point))
+            direct = 0.
+            intervals = sorted(breaks)
+            for left, right in zip(intervals, intervals[1:]):
+                for location in (-1 / math.sqrt(3), 1 / math.sqrt(3)):
+                    u = (left + right) / 2 + (right - left) * location / 2
+                    predictions = np.clip(slopes * u + deficits * centers, -radius, radius)
+                    direct += (right - left) / (4 * amplitude) * np.min((u - predictions) ** 2)
+            self.assertAlmostEqual(direct, sharp, places=11)
+            # A second independent calculation integrates the universal
+            # sublevel-set measure bound, rather than a specific carrier.
+            levels = {0., amplitude, amplitude * chi, amplitude - radius}
+            if chi < 1:
+                threshold = radius * chi / (1 - chi)
+                if 0 < threshold < amplitude:
+                    levels.add(threshold)
+            integrated = 0.
+            levels = sorted(levels)
+            for left, right in zip(levels, levels[1:]):
+                for location in (-1 / math.sqrt(3), 1 / math.sqrt(3)):
+                    t = (left + right) / 2 + (right - left) * location / 2
+                    cdf = min(1., (radius + t) / amplitude, t / (amplitude * chi) if chi else math.inf)
+                    integrated += (right - left) / 2 * 2 * t * (1 - cdf)
+            self.assertAlmostEqual(integrated, sharp, places=11)
+            for scale in (1e-5, 1e5):
+                transformed = decoding_budget_curve(amplitude, np.array(bounds) * scale,
+                                                    lip / scale, diameter * scale)[0]
+                self.assertAlmostEqual(transformed, sharp, places=11)
+
+    def test_metric_readout_regression(self):
+        rng = np.random.default_rng(809)
+        source = np.array([-1., .3, 2.1])
+        weights = np.array([.1, .2, .7])
+        mean = np.dot(weights, source)
+        variance = np.dot(weights, (source - mean) ** 2)
+        for width, dimension, turns, lip in itertools.product((1, 3, 7), (3, 5), (0, 2, 5), (.1, 1., 10.)):
+            coefficient = .7 * float(dimension - 1) ** (-turns)
+            carrier = np.full(width, coefficient)
+            features = source[:, None] * carrier
+            fitted, noise, dual = lipschitz_regression(features, source, weights, lip)
+            rate = min(1., lip * np.linalg.norm(carrier))
+            expected = mean + rate * (source - mean)
+            np.testing.assert_allclose(fitted, expected, atol=2e-9)
+            self.assertAlmostEqual(noise, 0.)
+            error = np.dot(weights, (source - fitted) ** 2)
+            self.assertAlmostEqual(error, variance * (1 - rate) ** 2)
+            self.assertAlmostEqual(error, dual, places=9)
+        for count, trial, lip in itertools.product((3, 4), range(4), (0., .4, 1.3)):
+            features = rng.normal(size=(count, 2))
+            target = rng.normal(size=count)
+            weights = rng.uniform(.2, 1, count)
+            weights /= weights.sum()
+            fitted, noise, dual = lipschitz_regression(features, target, weights, lip)
+            distance = np.linalg.norm(features[:, None] - features[None, :], axis=-1)
+            self.assertTrue(np.all(abs(fitted[:, None] - fitted[None, :]) <= lip * distance + 1e-8))
+            self.assertAlmostEqual(np.dot(weights, (target - fitted) ** 2), noise + dual, places=8)
+            extended = np.min(fitted[None, :] + lip * distance, axis=1)
+            np.testing.assert_allclose(extended, fitted, atol=1e-8)
+            if lip == 0:
+                np.testing.assert_allclose(fitted, np.dot(weights, target), atol=1e-8)
+        # Coincident features retain their conditional target variance.
+        features = np.array([[0.], [0.], [1.], [1.]])
+        target, weights = np.array([-1., 1., -1., 1.]), np.array([.1, .3, .2, .4])
+        fitted, noise, dual = lipschitz_regression(features, target, weights, 10.)
+        self.assertAlmostEqual(dual, 0.)
+        self.assertAlmostEqual(np.dot(weights, (target - fitted) ** 2), noise)
+        # The normalized feature interface has a bounded range; its head only
+        # pays for the coefficient in that interface's actual subspace.
+        for channels, centered, epsilon, scale in itertools.product((1, 3, 8), (False, True),
+                                                                   (1e-5, .3), (0., .5, 5.)):
+            projection = np.eye(channels) - (np.ones((channels, channels)) / channels if centered else 0.)
+            x = scale * rng.normal(size=channels)
+            z = projection @ x
+            q = np.dot(z, z) / channels
+            normalized = z / math.sqrt(q + epsilon)
+            jacobian = (np.eye(channels) / math.sqrt(q + epsilon)
+                        - np.outer(z, z) / (channels * (q + epsilon) ** 1.5)) @ projection
+            self.assertLessEqual(np.linalg.norm(normalized), math.sqrt(channels) + 1e-12)
+            self.assertLessEqual(np.linalg.norm(jacobian, 2), epsilon ** -.5 + 1e-10)
+            gain, head = rng.normal(size=(2, channels))
+            coefficient = projection @ (gain * head)
+            self.assertAlmostEqual(np.dot(head, gain * normalized), np.dot(coefficient, normalized))
+        # Logistic loss has the same metric flow, with Bernoulli entropy in
+        # place of the quadratic node penalty. Construct independent KKT data.
+        rng = np.random.default_rng(929)
+        for count, lip in itertools.product((3, 5), (.2, 1.)):
+            x = np.linspace(-1, 1, count)
+            distance = abs(x[:, None] - x[None, :])
+            weights = rng.uniform(.1, 1, count)
+            weights /= weights.sum()
+            scores = lip * x + .2
+            q = 1 / (1 + np.exp(-scores))
+            flow = np.zeros((count, count))
+            scale = np.min(weights * np.minimum(q, 1 - q)) / 8
+            for i in range(count - 1):
+                flow[i + 1, i] = scale * rng.uniform(.2, .8)
+            balance = flow.sum(axis=1) - flow.sum(axis=0)
+            posterior = q + balance / weights
+            self.assertTrue(np.all((posterior > 0) & (posterior < 1)))
+            primal = np.dot(weights, np.logaddexp(0, scores) - posterior * scores)
+            dual = sum(w * entropy([p, 1 - p]) for w, p in zip(weights, q)) - lip * np.sum(flow * distance)
+            self.assertAlmostEqual(primal, dual)
+            # A zero-slope head uses prior entropy; an unconstrained head uses
+            # the mean conditional entropy.
+            prior = np.dot(weights, posterior)
+            score = math.log(prior / (1 - prior))
+            self.assertAlmostEqual(np.dot(weights, np.logaddexp(0, score) - posterior * score),
+                                   entropy([prior, 1 - prior]))
+            logits = np.log(posterior / (1 - posterior))
+            self.assertAlmostEqual(np.dot(weights, np.logaddexp(0, logits) - posterior * logits),
+                                   sum(w * entropy([p, 1 - p]) for w, p in zip(weights, posterior)))
+        # Deterministic opposite labels: every finite slope has active coupling.
+        for lip in (0., .2, 2.):
+            weights = np.array([.3, .7])
+            left, right = -80., 80.
+            for _ in range(100):
+                center = (left + right) / 2
+                q = 1 / (1 + np.exp(-np.array([center, center + lip])))
+                if np.dot(weights, q) < .7:
+                    left = center
+                else:
+                    right = center
+            scores = np.array([center, center + lip])
+            multiplier = weights[0] * q[0]
+            np.testing.assert_allclose(q, [multiplier / .3, 1 - multiplier / .7], atol=1e-14)
+            primal = np.dot(weights, np.logaddexp(0, scores) - np.array([0., 1.]) * scores)
+            dual = sum(w * entropy([p, 1 - p]) for w, p in zip(weights, q)) - lip * multiplier
+            self.assertAlmostEqual(primal, dual)
+
+    def test_metric_margin_conflict_cut(self):
+        rng = np.random.default_rng(917)
+        for count, trial, lip, margin in itertools.product(range(3, 8), range(6), (0., .5, 2.), (.2, .7)):
+            features = rng.integers(-1, 2, size=(count, 2)).astype(float)
+            labels = rng.choice((-1., 1.), count)
+            weights = rng.uniform(.1, 1, count)
+            weights /= weights.sum()
+            distances = np.linalg.norm(features[:, None] - features[None, :], axis=-1)
+            conflict = (labels[:, None] != labels[None, :]) & (lip * distances < 2 * margin)
+            positive, negative = np.flatnonzero(labels > 0), np.flatnonzero(labels < 0)
+            reaches = [{k for k, i in enumerate(positive) if conflict[i, j]} for j in negative]
+            cut = terminal_flow(weights[positive], reaches, weights[negative]).sum()
+            best, removed = math.inf, None
+            for bits in range(1 << count):
+                lost = np.array([bool(bits & (1 << i)) for i in range(count)])
+                keep = ~lost
+                if not np.any(conflict & keep[:, None] & keep[None, :]):
+                    mass = weights[lost].sum()
+                    if mass < best:
+                        best, removed = mass, lost
+            self.assertAlmostEqual(cut, best)
+            keep = np.flatnonzero(~removed)
+            # McShane's explicit extension attains the cut error.
+            scores = np.min(margin * labels[keep][None, :] + lip * distances[:, keep], axis=1)
+            self.assertTrue(np.all(abs(scores[:, None] - scores[None, :]) <= lip * distances + 1e-10))
+            actual = weights[labels * scores < margin - 1e-9].sum()
+            self.assertAlmostEqual(actual, best)
+        # Equality in the separation threshold is feasible for both labels.
+        for lip, expected in ((0., .2), (.99, .2), (1., 0.)):
+            reaches = [{0}] if lip < 1 else [set()]
+            cut = terminal_flow([.2], reaches, [.8]).sum()
+            self.assertAlmostEqual(cut, expected)
 
     def test_source_recovery_and_gain_invariance(self):
         for sources in (1, 2, 5, 11):
