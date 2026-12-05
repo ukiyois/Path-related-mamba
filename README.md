@@ -5,7 +5,7 @@ an axis-aligned, orthant or serialized scan needs to carry a signal along a path
 what changes when the scan is coupled, covers more orthants, or routes its coupling in 3-D.
 
 Current progress and the plan for the next steps, for collaborators (in Chinese):
-[docs/status_and_plan_20261130.md](docs/status_and_plan_20261130.md).
+[docs/research_status.md](docs/research_status.md).
 
 ## Layout
 
@@ -21,8 +21,8 @@ Current progress and the plan for the next steps, for collaborators (in Chinese)
   - scope: `thin2d.py`, `vessel3d.py` (ordinary thin-structure segmentation), `catchment.py` (catchment delineation);
   - analysis: `depend_citymap.py`, `depend_pulmav.py`, `depend_catchment.py` (input-gradient dependence of trained
     networks), `vessel_pieces.py` (pieces of real vessel paths per path family), `bench_fix.py` (cost of the remedies);
-  - theory checks on the CPU: `theory/` (window-attention reach, capacity across a cut, reach of each path family on
-    the city maps with and without the depthwise convolution before the scan);
+  - theory checks on the CPU: `theory/` (sharp complete-block propagation depths, feature stride, routing efficiency,
+    finite softmax, source recovery, and historical city-map support audits);
   - published mixers wrapped from their official code: `zoo2d_ext.py`, `zoo2d.py`;
   - data preparation: `explore3d/data/`; result tables: `explore3d/summ_*.py`.
 - `third_party/`: `baselines.txt` pins the official repositories; `fetch_baselines.sh` clones them;
@@ -56,12 +56,14 @@ augmentation sequence. Pathfinder retains both the best-validation weights and a
 The ordinary segmentation drivers now save weights as well. Archived NumPy generator checkpoints and older convolution
 parameter paths are supported by the shared loader.
 
-The historical `b0` control and the new independent-axis control are different operators. The detailed impact audit,
-the limits of the theoretical interpretation, and a conditional six-run minimum for a new matched real-task comparison
-are in [the b0 audit](docs/b0_audit_20261130.md). A standalone CPU counterexample needs only NumPy:
+The historical `b0` control and the new independent-axis control are different operators. Their current theoretical
+mapping and the conditional six-run minimum for a new matched comparison are in
+[the unified research record](docs/research_status.md); the [original audit](docs/b0_audit_20261130.md) preserves its
+evidence. Standalone CPU checks need only NumPy:
 
 ```text
 python -B explore3d/theory/audit_composition.py
+python -B explore3d/theory/check_propagation_laws.py
 ```
 
 Small CPU correctness checks, without data downloads or experiment training:
