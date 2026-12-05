@@ -37,7 +37,7 @@ $$
 $$
 
 $\beta=\infty$ 是硬输出 mask，取 $\infty\cdot0=0$。公式同时决定层内接缝、跨 block 墙外值、两种起步方向与多阶段的影响。
-$\beta\ge2$ 与硬 mask 有相同最小阶；$\beta=1,0$ 的额外通路由该式精确给出。
+bulk 项在 $\beta\ge2$ 即饱和到硬 mask 的阶；有限端口对严格种子的作用同时由 $\sigma_L$ 精确计算。
 $\beta>0$ 时 bulk 硬支撑深度为 $\lceil(\ell+\delta)/(2R+6t-2)\rceil$；
 $\beta=0$ 时为 $\lceil(\ell+\delta+2)/(2R+6t)\rceil$。完整深度为它与 $L_{\rm seed}$ 的最大值。
 下界由 clipped transverse potential 逐边相加证明，上界由指定墙外 ports 与射线长度的构造取等。
