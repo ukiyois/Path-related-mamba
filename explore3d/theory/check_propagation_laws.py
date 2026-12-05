@@ -109,6 +109,78 @@ def entropy(p):
     return -float(np.sum(p[positive] * np.log(p[positive])))
 
 
+ORDER_INF = 10 ** 7
+
+
+def order_local(value, radius):
+    """Minimum attenuation order of a full local kernel, with clipped boundaries."""
+    if not radius:
+        return value.copy()
+    height, width = value.shape
+    padded = np.pad(value, radius, constant_values=ORDER_INF)
+    result = np.full_like(value, ORDER_INF)
+    for i, j in itertools.product(range(2 * radius + 1), repeat=2):
+        np.minimum(result, padded[i:i + height, j:j + width], out=result)
+    return result
+
+
+def order_phase(value, derivative, gate, gate_derivative, signs=(1, 1), coupled=False):
+    """Unroll strict value/tangent recurrences in the tropical product algebra."""
+    flips = tuple(i for i, sign in enumerate(signs) if sign < 0)
+    u, du, g, dg = [np.flip(x, flips) for x in (value, derivative, gate, gate_derivative)]
+    h, v, dh, dv = [np.full_like(u, ORDER_INF) for _ in range(4)]
+    if not coupled:
+        for i in range(1, len(u)):
+            h[i] = np.minimum(u[i - 1], g[i - 1] + h[i - 1])
+            dh[i] = np.minimum.reduce((du[i - 1], g[i - 1] + dh[i - 1], dg[i - 1] + h[i - 1]))
+        for j in range(1, u.shape[1]):
+            v[:, j] = np.minimum(u[:, j - 1], g[:, j - 1] + v[:, j - 1])
+            dv[:, j] = np.minimum.reduce((du[:, j - 1], g[:, j - 1] + dv[:, j - 1],
+                                         dg[:, j - 1] + v[:, j - 1]))
+    else:
+        for front in range(1, sum(u.shape) - 1):
+            rows = np.arange(max(0, front - u.shape[1] + 1), min(u.shape[0], front + 1))
+            cols = front - rows
+            for axis in (0, 1):
+                keep = rows > 0 if axis == 0 else cols > 0
+                r, c = rows[keep], cols[keep]
+                x, y = (r - 1, c) if axis == 0 else (r, c - 1)
+                arrived = np.minimum(h[x, y], v[x, y])
+                darrived = np.minimum(dh[x, y], dv[x, y])
+                state, dstate = (h, dh) if axis == 0 else (v, dv)
+                state[r, c] = np.minimum(u[x, y], g[x, y] + arrived)
+                dstate[r, c] = np.minimum.reduce((du[x, y], g[x, y] + darrived,
+                                                  dg[x, y] + arrived))
+    return tuple(np.flip(x, flips) for x in (np.minimum(h, v), np.minimum(dh, dv)))
+
+
+def order_block(value, derivative, mask, radius, pairs, beta, coupled):
+    old_value, old_derivative = value, derivative
+    value, derivative = order_local(value, radius), order_local(derivative, radius)
+    gate = (~mask).astype(np.int64)
+    # All phases reuse gates from the original block input. Let their footprint
+    # use the whole local kernel, so these are genuine additional tangent branches.
+    input_derivative = order_local(old_derivative, radius)
+    gate_derivative = np.minimum(ORDER_INF, input_derivative + gate)
+    for _ in range(pairs):
+        forward, df = order_phase(value, derivative, gate, gate_derivative, coupled=coupled)
+        reverse, dr = order_phase(forward, df, gate, gate_derivative, (-1, -1), coupled)
+        value = np.minimum.reduce((value, forward, reverse))
+        derivative = np.minimum.reduce((derivative, df, dr))
+    derivative = np.minimum(derivative, input_derivative + value)  # dynamic read-out
+    charge = np.where(mask, 0, beta)
+    return (np.minimum(old_value, np.minimum(ORDER_INF, value + charge)),
+            np.minimum(old_derivative, np.minimum(ORDER_INF, derivative + charge)))
+
+
+def oriented_staircase(length, delta, margin):
+    points, mask = staircase(length, margin)
+    if delta:
+        mask = mask.T[::-1, ::-1]
+        points = [(mask.shape[0] - 1 - c, mask.shape[1] - 1 - r) for r, c in points]
+    return points, mask
+
+
 class PropagationChecks(unittest.TestCase):
     def test_explicit_sweep_classification(self):
         def acyclic(steps, dimension, side):
@@ -175,6 +247,140 @@ class PropagationChecks(unittest.TestCase):
             trace = (np.array(points) + offset) // stride
             changes = np.any(np.diff(trace, axis=0) != 0, axis=1).sum()
             self.assertEqual(changes, np.abs(trace[-1] - trace[0]).sum())
+        # Every within-cell row/column offset and either initial phase parity.
+        for stride in range(1, 7):
+            for r, c, delta, length in itertools.product(range(stride), range(stride), (0, 1), range(41)):
+                steps = np.array([(1, 0) if (i + delta) % 2 == 0 else (0, -1)
+                                  for i in range(length)], dtype=int).reshape(-1, 2)
+                fine = np.vstack((np.zeros((1, 2), dtype=int), np.cumsum(steps, axis=0)))
+                coarse = (fine + (r, c + 50 * stride)) // stride
+                changes = np.diff(coarse, axis=0)
+                changes = changes[np.any(changes != 0, axis=1)]
+                n_a, n_b = (length + 1 - delta) // 2, (length + delta) // 2
+                count_a = (r + n_a) // stride
+                count_b = (stride - 1 - c + n_b) // stride
+                self.assertEqual(len(changes), count_a + count_b)
+                if len(changes):
+                    first_b = int(2 * (c + 1) - delta < 2 * (stride - r) - 1 + delta)
+                    expected = [(1, 0) if (i + first_b) % 2 == 0 else (0, -1)
+                                for i in range(len(changes))]
+                    np.testing.assert_array_equal(changes, expected)
+
+    def test_full_selective_depth_permeability_frontier(self):
+        for delta, length, radius, pairs, beta, coupled in itertools.product(
+                (0, 1), range(1, 21), range(3), (1, 2), (0, 1, 2, 5), (False, True)):
+            points, mask = oriented_staircase(length, delta, radius + 3)
+            value = np.zeros(mask.shape, dtype=np.int64)  # arbitrary nonzero background values
+            derivative = np.full_like(value, ORDER_INF)
+            derivative[points[0]] = 0
+            n_a = (length + 1 - delta) // 2
+            for layers in range(1, 5):
+                value, derivative = order_block(value, derivative, mask, radius, pairs, beta, coupled)
+                deficit = n_a + delta - (radius + 3 * pairs - 1) * layers
+                want = min(beta * h + 2 * max(0, deficit - h) for h in range(layers))
+                self.assertEqual(derivative[points[-1]], want,
+                                 (delta, length, radius, pairs, beta, coupled, layers))
+
+    def test_heterogeneous_and_boundary_frontiers(self):
+        configurations = (
+            ((0, 1, 2), (1, 2, 1), (0, 3, 1)),
+            ((2, 0, 1), (2, 1, 2), (5, 1, 0)),
+            ((0, 0, 0), (1, 1, 1), (1, 0, 2)),
+            ((1, 1, 2), (1, 2, 1), (0, 1, 5)),
+        )
+        for delta, length, config, coupled in itertools.product((0, 1), range(1, 33),
+                                                               configurations, (False, True)):
+            radii, pairs, prices = config
+            points, mask = oriented_staircase(length, delta, max(radii) + 3)
+            value = np.zeros(mask.shape, dtype=np.int64)
+            derivative = np.full_like(value, ORDER_INF)
+            derivative[points[0]] = 0
+            capacity = 0
+            for j, (radius, count, beta) in enumerate(zip(radii, pairs, prices)):
+                capacity += radius + 3 * count - 1
+                value, derivative = order_block(value, derivative, mask, radius, count, beta, coupled)
+                deficit = max(0, (length + 1 - delta) // 2 + delta - capacity)
+                saving = sum(max(0, 2 - price) for price in sorted(prices[:j])[:deficit])
+                self.assertEqual(derivative[points[-1]], 2 * deficit - saving,
+                                 (delta, length, config, coupled, j))
+        # Clip all image margins: the source is at a corner of the endpoint rectangle.
+        for delta, length, radius, beta in itertools.product((0, 1), range(1, 25), (1, 2), (0, 1, 2, 5)):
+            points, mask = oriented_staircase(length, delta, 0)
+            value = np.zeros(mask.shape, dtype=np.int64)
+            derivative = np.full_like(value, ORDER_INF)
+            derivative[points[0]] = 0
+            for layers in range(1, 4):
+                value, derivative = order_block(value, derivative, mask, radius, 1, beta, False)
+                deficit = (length + 1 - delta) // 2 + delta - (radius + 2) * layers
+                want = min(beta * h + 2 * max(0, deficit - h) for h in range(layers))
+                self.assertEqual(derivative[points[-1]], want)
+
+    def test_full_nonlinear_derivative_order(self):
+        # Complex differentiation of the actual nonlinear recurrence is independent
+        # of the order algebra; B/C and both phases depend on the original input.
+        step = 1e-25
+        for delta, radius, layers, beta, coupled in itertools.product((0, 1), (0, 1), (1, 2),
+                                                                     (0, 1, 2), (False, True)):
+            length = 10
+            points, mask = oriented_staircase(length, delta, radius + 3)
+
+            def run(epsilon):
+                v = np.ones(mask.shape, dtype=complex)
+                v[points[0]] += step * 1j
+                for _ in range(layers):
+                    gate = np.where(mask, 1., epsilon) * (.8 + .1 * np.tanh(v))
+                    u = local_mix(v, np.ones(mask.shape), radius) * (1 + .1 * np.tanh(v))
+                    forward = phase(u, gate, coupled=coupled)
+                    reverse = phase(forward, gate, (-1, -1), coupled)
+                    out = (u + forward + reverse) * (1 + .15 * np.tanh(v))
+                    v = v + np.where(mask, 1., epsilon ** beta) * out
+                return v[points[-1]].imag / step
+
+            small, large = run(1e-7), run(3e-7)
+            measured = math.log(large / small) / math.log(3)
+            deficit = (length + 1 - delta) // 2 + delta - (radius + 2) * layers
+            want = min(beta * h + 2 * max(0, deficit - h) for h in range(layers))
+            self.assertAlmostEqual(measured, want, delta=2e-5)
+
+    def test_task_innovation_frontier_and_normalized_attainment(self):
+        inputs = np.array(list(itertools.product((-1., 1.), repeat=3)))
+        weights = np.array([1., 2., 3., 4., 2., 1., 5., 3.])
+        weights /= weights.sum()  # correlated payloads are allowed
+        target = inputs[:, 0] * inputs[:, 1] + 2 * inputs[:, 2] + inputs[:, 1]
+        means, risks = [], []
+        for reached in ((), (0,), (0, 1), (0, 1, 2)):
+            prediction = np.empty(len(inputs))
+            groups = {}
+            for i, sample in enumerate(inputs):
+                groups.setdefault(tuple(sample[list(reached)]), []).append(i)
+            for indices in groups.values():
+                prediction[indices] = np.average(target[indices], weights=weights[indices])
+            means.append(prediction)
+            risks.append(np.sum(weights * (target - prediction) ** 2))
+        self.assertGreater(risks[0], risks[1])
+        self.assertAlmostEqual(risks[-1], 0)
+        for j in range(len(risks) - 1):
+            self.assertAlmostEqual(risks[j] - risks[j + 1],
+                                   np.sum(weights * (means[j + 1] - means[j]) ** 2))
+        kernel = np.array([[1., 0., 0.], [.2, 1., 0.], [0., .4, 1.]])
+        payload = np.array([-.7, 1.3, .21])
+        for centered in (False, True):
+            features = np.zeros((3, 7))
+            for p in range(3):
+                features[p, 2 * p:2 * p + 2] = payload[p], 1.
+            for depth in range(1, 4):
+                features = kernel @ features
+                if centered:
+                    features -= features.mean(axis=1, keepdims=True)
+                features = 1.7 * features / np.sqrt((features ** 2).mean(axis=1, keepdims=True) + .01)
+                if centered:
+                    features += np.array([[.2], [-.4], [.7]])
+                for q, p in itertools.product(range(3), repeat=2):
+                    pair = features[q, 2 * p:2 * p + 2] - features[q, -1]
+                    if np.linalg.matrix_power(kernel, depth)[q, p] > 0:
+                        self.assertAlmostEqual(pair[0] / pair[1], payload[p], places=12)
+                    else:
+                        np.testing.assert_allclose(pair, 0, atol=2e-14)
 
     def test_strict_phase_seed_and_image_boundary(self):
         for length in (5, 10, 19):
@@ -276,6 +482,82 @@ class PropagationChecks(unittest.TestCase):
         self.assertEqual(abs(routed[1, 0]) / np.abs(routed[:, 0]).sum(), 1)
         near = np.array([.001, .998, -.001])
         self.assertAlmostEqual(np.abs(near - (0, 1, 0)).sum(), .004)
+
+    def test_all_path_gain_efficiency_and_variational_identity(self):
+        edges = {0: [(1, .4), (2, .6)], 1: [(3, .7), (6, .2)],
+                 2: [(3, .3), (4, .5)], 3: [(5, .6), (6, .4)], 4: [(5, .8)]}
+        paths = []
+
+        def visit(node, vertices, probability, gain):
+            if node not in edges:
+                paths.append((vertices + (node,), probability, gain))
+                return
+            total = sum(weight for _, weight in edges[node])
+            for child, weight in edges[node]:
+                visit(child, vertices + (node,), probability * weight / total, gain * total)
+
+        visit(0, (), 1., 1.)
+        probabilities = np.array([p for _, p, _ in paths])
+        gains = np.array([g for _, _, g in paths])
+        success = np.array([vertices[-1] == 5 for vertices, _, _ in paths])
+        self.assertAlmostEqual(probabilities.sum(), 1)
+        transfer = probabilities[success] @ gains[success]
+        propagated = np.zeros(7)
+        propagated[0] = 1
+        for parent, outgoing in edges.items():
+            for child, weight in outgoing:
+                propagated[child] += weight * propagated[parent]
+        self.assertAlmostEqual(transfer, propagated[5])
+        optimum = probabilities[success] * gains[success] / transfer
+        trial = np.arange(1., len(optimum) + 1)
+        trial /= trial.sum()
+        objective = trial @ np.log(gains[success]) - np.sum(trial * np.log(trial / probabilities[success]))
+        self.assertAlmostEqual(math.log(transfer) - objective, np.sum(trial * np.log(trial / optimum)))
+        v = np.zeros(7)
+        v[5] = 1
+        for parent in sorted(edges, reverse=True):
+            total = sum(weight for _, weight in edges[parent])
+            v[parent] = sum(weight * v[child] / total for child, weight in edges[parent])
+        self.assertAlmostEqual(v[0], probabilities[success].sum())
+        conditioned = np.where(success, probabilities / v[0], 0.)
+        self.assertAlmostEqual(np.abs(conditioned - probabilities).sum() / 2, 1 - v[0])
+        local_kl = 0.
+        for (vertices, _, _), mass in zip(paths, conditioned):
+            if not mass:
+                continue
+            path_cost = 0.
+            for parent, child in zip(vertices, vertices[1:]):
+                total = sum(weight for _, weight in edges[parent])
+                probability = dict(edges[parent])[child] / total
+                conditional_probability = probability * v[child] / v[parent]
+                path_cost += math.log(conditional_probability / probability)
+            local_kl += mass * path_cost
+        self.assertAlmostEqual(local_kl, -math.log(v[0]))
+        self.assertGreater(v[0], probabilities[success].max())  # actual multi-path compensation
+        for t in (trial, optimum, np.full(len(optimum), 1 / len(optimum))):
+            self.assertGreaterEqual(np.sum(t * np.log(t / probabilities[success])), -math.log(v[0]) - 1e-14)
+
+    def test_positive_response_resolvent(self):
+        for matrix in (np.array([[.1, .7], [.2, .05]]),
+                       np.array([[0., 5.], [0., 0.]]),
+                       np.array([[.1, .2, .1], [.3, .05, .1], [.1, .2, .15]])):
+            dimension, side = len(matrix), 15
+            response = np.zeros((side,) * dimension + (dimension,))
+            for site in itertools.product(range(side), repeat=dimension):
+                for axis in range(dimension):
+                    if site[axis]:
+                        predecessor = list(site)
+                        predecessor[axis] -= 1
+                        response[site + (axis,)] = 1 + matrix[axis] @ response[tuple(predecessor)]
+            envelope = np.linalg.solve(np.eye(dimension) - matrix, np.ones(dimension))
+            self.assertTrue(np.all(response <= envelope + 1e-13))
+            partial, power = np.zeros(dimension), np.ones(dimension)
+            for _ in range(side - 1):
+                partial += power
+                power = matrix @ power
+            self.assertTrue(np.all(response[(-1,) * dimension] >= partial - 1e-13))
+            self.assertTrue(np.all(envelope - response[(-1,) * dimension] < 1e-3))
+        self.assertGreater(np.linalg.norm(np.array([[0., 5.], [0., 0.]]), 1), 1)
 
     def test_finite_softmax_and_selectivity_optimum(self):
         rng = np.random.default_rng(251)

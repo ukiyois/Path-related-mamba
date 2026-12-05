@@ -21,8 +21,9 @@ Current progress and the plan for the next steps, for collaborators (in Chinese)
   - scope: `thin2d.py`, `vessel3d.py` (ordinary thin-structure segmentation), `catchment.py` (catchment delineation);
   - analysis: `depend_citymap.py`, `depend_pulmav.py`, `depend_catchment.py` (input-gradient dependence of trained
     networks), `vessel_pieces.py` (pieces of real vessel paths per path family), `bench_fix.py` (cost of the remedies);
-  - theory checks on the CPU: `theory/` (sharp complete-block propagation depths, feature stride, routing efficiency,
-    finite softmax, source recovery, and historical city-map support audits);
+  - theory checks on the CPU: `theory/` (complete selective value/tangent propagation, exact depth/permeability
+    frontiers, heterogeneous blocks and feature stride, all-path routing efficiency, finite softmax,
+    normalized source recovery, task information, and historical city-map support audits);
   - published mixers wrapped from their official code: `zoo2d_ext.py`, `zoo2d.py`;
   - data preparation: `explore3d/data/`; result tables: `explore3d/summ_*.py`.
 - `third_party/`: `baselines.txt` pins the official repositories; `fetch_baselines.sh` clones them;
