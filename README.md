@@ -23,7 +23,7 @@ Current progress and the plan for the next steps, for collaborators (in Chinese)
     networks), `vessel_pieces.py` (pieces of real vessel paths per path family), `bench_fix.py` (cost of the remedies);
   - theory checks on the CPU: `theory/` (complete selective value/tangent propagation, real-weighted analytic
     profiles, exact junction geometry and depth/permeability
-    frontiers and exact finite-image seeds, anisotropic kernels and interleaved feature scales, all-path/dense-query
+    frontiers and exact finite-image seeds, anisotropic kernels, interleaved scale-state profiles and prefix certificates, all-path/dense-query
     routing, fixed fresh-injection ports, finite softmax, normalized source recovery, task-risk decompositions for
     actual head inputs, sharp information/accuracy conversion, posterior control codes, finite order/MST precision,
     exact decoding budgets and metric regression/log-loss/margin

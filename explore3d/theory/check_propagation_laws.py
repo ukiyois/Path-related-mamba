@@ -212,6 +212,7 @@ def coarse_cell_end(index, stride, origin, delta):
 
 
 def hierarchy_frontier(k, stride, radius, pairs, kind, origin, delta):
+    """Closed prefix law; the caller certifies the required prefix/seed state."""
     index = coarse_index(k, stride, origin, delta)
     if kind == "axis":
         end = index + 2 * radius + 1
@@ -221,7 +222,49 @@ def hierarchy_frontier(k, stride, radius, pairs, kind, origin, delta):
         coarse_delta = int(col_time < row_time)
         capacity = radius + 1 if kind == "masked" else radius + 3 * pairs - 1
         end = index + 2 * capacity - (index + coarse_delta) % 2
+        if kind == 'masked' and radius == 0 and index == 0 and coarse_delta == 1:
+            end = 0
     return coarse_cell_end(end, stride, origin, delta)
+
+
+def phase_reach_profile(values, mask, signs=(1, 1), coupled=False):
+    """Push input-label bitsets over the strict phase's explicit state edges."""
+    states = [np.zeros(mask.shape, dtype=object) for _ in range(2)]
+    sites = sorted(np.ndindex(mask.shape), key=lambda x: sum(s * v for s, v in zip(signs, x)))
+    for x in sites:
+        for axis, sign in enumerate(signs):
+            y = list(x)
+            y[axis] += sign
+            if not 0 <= y[axis] < mask.shape[axis]:
+                continue
+            y = tuple(y)
+            carried = states[axis][x] if not coupled else states[0][x] | states[1][x]
+            states[axis][y] |= values[x] | (carried if mask[x] else 0)
+    return states[0] | states[1]
+
+
+def block_reach_profile(mask, radius, pairs, kind, coupled):
+    """Exact Boolean transfer matrix, with one bit for every input grid cell."""
+    basis = np.zeros(mask.shape, dtype=object)
+    for index, x in enumerate(np.ndindex(mask.shape)):
+        if mask[x]:
+            basis[x] = 1 << index
+    local = np.zeros(mask.shape, dtype=object)
+    for x in np.ndindex(mask.shape):
+        if mask[x]:
+            for y in np.ndindex(mask.shape):
+                if max(abs(a - b) for a, b in zip(x, y)) <= radius:
+                    local[x] |= basis[y]
+    out = local
+    if kind == 'axis':
+        out = out | phase_reach_profile(local, mask) | phase_reach_profile(local, mask, (-1, -1))
+    else:
+        for _ in range(pairs):
+            forward = phase_reach_profile(out, mask, coupled=coupled)
+            reverse = phase_reach_profile(forward * mask if kind == 'masked' else forward,
+                                          mask, (-1, -1), coupled)
+            out = out | forward | reverse
+    return (basis | out) * mask
 
 
 def port_standardized_optimum(supplies, reaches, difficulties):
@@ -462,6 +505,21 @@ class PropagationChecks(unittest.TestCase):
         # Non-nearest stencils need a halfspace, not necessarily a coordinate orthant.
         self.assertTrue(acyclic([(1, 0), (-1, 2)], 2, 5))
         self.assertFalse(acyclic([(2, 0), (0, 2), (-1, -1)], 2, 5))
+        # Lexicographic potentials cover arbitrary offset families. A finite
+        # truncation compresses to one linear potential; its infinite union need not.
+        for limit in (1, 2, 5, 12, 32):
+            steps = [(0, 1)] + [(1, -n) for n in range(1, limit + 1)]
+            linear = np.array([1., 1 / (2 * limit)])
+            self.assertTrue(all(np.dot(linear, step) > 0 for step in steps))
+            self.assertTrue(all(next(v for v in step if v) > 0 for step in steps))
+            self.assertTrue(acyclic(steps, 2, 5))
+        for first, second in itertools.product((-3., .5, 7.), (.01, 1., 4.)):
+            n = max(1, math.floor(first / second) + 1)
+            self.assertLess(np.dot([first, second], [1, -n]), 0)
+        for dimension in (1, 2, 3):
+            steps = [step for step in itertools.product(range(-2, 3), repeat=dimension)
+                     if any(step) and next(v for v in step if v) > 0]
+            self.assertTrue(acyclic(steps, dimension, 4))
 
     def test_800_exact_depths(self):
         count = 0
@@ -607,6 +665,126 @@ class PropagationChecks(unittest.TestCase):
                 stages_checked += 1
             cases += 1
         self.assertEqual((cases, stages_checked), (120, 570))
+
+    def test_complete_hierarchy_profiles_and_prefix_criterion(self):
+        def points_from(origin, delta, length, shape):
+            points = [origin]
+            for i in range(length):
+                row, col = points[-1]
+                point = (row + 1, col) if (i + delta) % 2 == 0 else (row, col - 1)
+                if not all(0 <= v < size for v, size in zip(point, shape)):
+                    return None
+                points.append(point)
+            return points
+
+        def positive(value, mask, radius, pairs, kind, coupled):
+            out = local_mix(value, mask, radius)
+            if kind == 'axis':
+                out = out + phase(out, mask) + phase(out, mask, (-1, -1))
+            else:
+                for _ in range(pairs):
+                    forward = phase(out, mask, coupled=coupled)
+                    reverse = phase(forward * mask if kind == 'masked' else forward,
+                                    mask, (-1, -1), coupled)
+                    out = out + forward + reverse
+            return (value + out) * mask
+
+        modes = (('axis', 1, False), ('masked', 1, False), ('masked', 1, True),
+                 ('raw', 1, False), ('raw', 2, False), ('raw', 1, True), ('raw', 2, True))
+        matrices = columns = prefix_tests = 0
+        for origin, delta, length, radius, mode in itertools.product(
+                itertools.product(range(4), repeat=2), (0, 1), range(1, 5), (0, 1), modes):
+            shape = (4, 4)
+            points = points_from(origin, delta, length, shape)
+            if points is None:
+                continue
+            mask = np.zeros(shape, bool)
+            mask[tuple(np.array(points).T)] = True
+            kind, pairs, coupled = mode
+            profile = block_reach_profile(mask, radius, pairs, kind, coupled)
+            q = np.empty((len(points), len(points)), bool)
+            for j, point in enumerate(points):
+                value = np.zeros(shape)
+                value[point] = 1
+                actual = positive(value, mask, radius, pairs, kind, coupled) > 0
+                bit = 1 << np.ravel_multi_index(point, shape).item()
+                expected = np.array([bool(v & bit) for v in profile.flat]).reshape(shape)
+                np.testing.assert_array_equal(actual, expected,
+                                              err_msg=str((origin, delta, length, radius, mode, j)))
+                q[:, j] = expected[tuple(np.array(points).T)]
+                columns += 1
+            arrivals = np.where(q, np.arange(len(points))[None, :], len(points)).min(axis=1)
+            certified = bool(np.all(np.diff(arrivals) >= 0))
+            all_prefixes = True
+            for end in range(len(points)):
+                reached = np.flatnonzero(q[:, :end + 1].any(axis=1))
+                is_prefix = np.array_equal(reached, np.arange(reached[-1] + 1))
+                all_prefixes = all_prefixes and is_prefix
+                self.assertEqual(reached.tolist(), np.flatnonzero(arrivals <= end).tolist())
+                if kind == 'axis' or kind == 'masked' or coupled or radius > 0 or delta == 0:
+                    self.assertTrue(is_prefix)
+                    if kind == 'axis':
+                        last = end + 2 * radius + 1
+                    else:
+                        capacity = radius + 1 if kind == 'masked' else radius + 3 * pairs - 1
+                        last = end + 2 * capacity - (end + delta) % 2
+                        masked_seed = kind == 'masked' and end == 0 and delta == 1
+                        no_neighbour = all(origin[i] + 1 == shape[i] for i in range(2))
+                        raw_seed = kind == 'raw' and coupled and end == 0 and delta == 1 and length == 1 and no_neighbour
+                        if radius == 0 and (masked_seed or raw_seed):
+                            last = 0
+                    self.assertEqual(reached[-1], min(length, last))
+                prefix_tests += 1
+            self.assertEqual(certified, all_prefixes)
+            matrices += 1
+        self.assertGreater(matrices, 200)
+        self.assertEqual(columns, prefix_tests)
+
+        # The old endpoint-only law fails on a finite strict seed and on a gap.
+        points = [(0, 1), (0, 0), (1, 0)]
+        mask = np.array([[True, True], [True, False]])
+        for kind, wanted in (('raw', [0, 2]), ('masked', [0])):
+            value = np.zeros((2, 2)); value[points[0]] = 1
+            out = positive(value, mask, 0, 1, kind, False)
+            self.assertEqual([i for i, p in enumerate(points) if out[p] > 0], wanted)
+
+        sequences = ((1, 2, 1), (2, 1, 2), (1, 2, 4, 2, 1),
+                     (4, 2, 1), (2, 4, 1), (1, 4, 1))
+        stages = 0
+        for scales, origin, delta, mode in itertools.product(
+                sequences, ((0, 7), (0, 6), (1, 7), (3, 4)), (0, 1), range(5)):
+            shape = (8, 8)
+            points = points_from(origin, delta, 6, shape)
+            if points is None:
+                continue
+            value = np.zeros(shape); value[origin] = 1
+            reached = value > 0
+            previous = 1
+            for j, stride in enumerate(scales):
+                if stride > previous:
+                    factor = stride // previous
+                    height, width = value.shape
+                    value = value.reshape(height // factor, factor, width // factor, factor).sum((1, 3))
+                    reached = reached.reshape(height // factor, factor, width // factor, factor).any((1, 3))
+                elif stride < previous:
+                    factor = previous // stride
+                    value = value.repeat(factor, axis=0).repeat(factor, axis=1)
+                    reached = reached.repeat(factor, axis=0).repeat(factor, axis=1)
+                mask = np.zeros(value.shape, bool)
+                coordinates = np.array(points) // stride
+                mask[tuple(coordinates.T)] = True
+                kind, pairs, coupled = modes[(mode + j) % len(modes)]
+                radius = int((mode + j) % 3 == 2)
+                profile = block_reach_profile(mask, radius, pairs, kind, coupled)
+                active = sum(1 << int(i) for i in np.flatnonzero(reached))
+                reached = np.array([bool(v & active) for v in profile.flat]).reshape(mask.shape)
+                value = positive(value * mask, mask, radius, pairs, kind, coupled)
+                value /= value.max()
+                np.testing.assert_array_equal(reached, value > 0,
+                                              err_msg=str((scales, origin, delta, mode, j)))
+                previous = stride
+                stages += 1
+        self.assertGreater(stages, 500)
 
     def test_aligned_hierarchy_rounded_budget(self):
         for tail, shift in itertools.product(itertools.product((1, 2, 4, 8), repeat=4), range(3)):
